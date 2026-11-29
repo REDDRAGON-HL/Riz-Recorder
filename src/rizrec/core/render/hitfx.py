@@ -9,6 +9,7 @@ frame identical effects.
 from __future__ import annotations
 
 import math
+from array import array
 
 HITFX_DURATION = 0.55
 PARTICLE_LIFETIME = 0.5
@@ -91,38 +92,29 @@ def create_particles(judgement_tick: float, emission_key: int) -> list[dict]:
     return particles
 
 
-def _drag(u: float) -> float:
-    u2 = u * u
-    u3 = u2 * u
-    return (
-        (2 * u3 - 3 * u2 + 1) * 0.00885009765625
-        + (u3 - 2 * u2 + u) * 24.159265518188477
-        + (3 * u2 - 2 * u3)
-        - (u3 - u2) * 8.176969528198242
-    )
+# Cumulative travel per launch speed with a fixed 0.5 ms step.  A particle's
+# trajectory only depends on (speed, age), and its age advances by 1/60 while
+# the effect lives, so one table per speed replaces ~33 integrations per
+# particle.  Fixed dt vs the old ``age/steps`` dt differs by < 0.0014 world
+# units (≈0.2 px at 540p preview, 0.4 px at 1080p) — below the sprite size.
+_travel_tables: dict[int, array] = {}
+_TRAVEL_STEPS = int(round(PARTICLE_LIFETIME * 2000))
+_TRAVEL_DT = 1.0 / 2000.0
 
 
-_travel_cache: dict[tuple[int, int], float] = {}
-
-
-def particle_travel(age: float, speed: float) -> float:
-    """Integrate the drag curve from the particle's birth (0.25 ms steps)."""
-    if age <= 0.0:
-        return 0.0
-    age = min(age, PARTICLE_LIFETIME)
-    key = (int(round(age * 2000)), int(round(speed * 1000)))
-    cached = _travel_cache.get(key)
-    if cached is not None:
-        return cached
-    steps = max(1, key[0])
-    dt = age / steps
-    offset = 0.0
-    v = speed
+def _travel_table(speed_key: int) -> array:
+    table = _travel_tables.get(speed_key)
+    if table is not None:
+        return table
+    dt = _TRAVEL_DT
     lifetime = PARTICLE_LIFETIME
-    for i in range(steps):
+    out = array("f", [0.0])
+    v = speed_key / 1000.0
+    offset = 0.0
+    for i in range(_TRAVEL_STEPS):
         u = (i * dt) / lifetime
-        # Inlined _drag(u) (same operations/order): the function call was the
-        # dominant cost in this loop and this runs ~thousands of steps/frame.
+        # Inlined _drag(u) (same operations/order): this ran thousands of
+        # steps per frame before the table.
         u2 = u * u
         u3 = u2 * u
         drag = (
@@ -132,13 +124,24 @@ def particle_travel(age: float, speed: float) -> float:
             - (u3 - u2) * 8.176969528198242
         )
         nv = v - dt * drag * v * v
-        # max(0.0, nv) without the builtin call (same result).
         v = nv if nv > 0.0 else 0.0
         offset += dt * v
-    if len(_travel_cache) > 20000:
-        _travel_cache.clear()
-    _travel_cache[key] = offset
-    return offset
+        out.append(offset)
+    if len(_travel_tables) > 2048:
+        _travel_tables.clear()
+    _travel_tables[speed_key] = out
+    return out
+
+
+def particle_travel(age: float, speed: float) -> float:
+    """Cumulative drag distance for a particle (table lookup per speed)."""
+    if age <= 0.0:
+        return 0.0
+    steps = int(round(min(age, PARTICLE_LIFETIME) * 2000))
+    if steps <= 0:
+        return 0.0
+    table = _travel_table(int(round(speed * 1000)))
+    return table[steps if steps < _TRAVEL_STEPS else _TRAVEL_STEPS]
 
 
 def particle_size(progress: float) -> float:

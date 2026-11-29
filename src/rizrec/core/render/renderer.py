@@ -71,10 +71,6 @@ def _rgba(c: Color, alpha: float = 1.0):
     return (c.r / 255.0, c.g / 255.0, c.b / 255.0, c.a / 255.0 * alpha)
 
 
-def _is_opaque_white(c: Color) -> bool:
-    return c.r == 255 and c.g == 255 and c.b == 255 and c.a == 255
-
-
 def _curve_stride(p, q, window_speed: float) -> int:
     """Sampling step the game uses for one chart segment.
 
@@ -483,8 +479,13 @@ class Renderer:
                     continue
 
                 # Only backdrop walls are truly huge; Quaoar runs on canvases
-                # whose normal floors are >1000, so span (not absolute fp) decides.
-                huge = abs(q.fp - p.fp) > 100.0
+                # whose normal floors are >1000, so span (not absolute fp)
+                # decides.  The span is only meaningful inside one canvas: a
+                # cross-canvas segment mixes two independent floor bases, so
+                # its fp difference says nothing about the on-screen length
+                # (the game just draws the chord between the two projected
+                # endpoints).
+                huge = p.canvas == q.canvas and abs(q.fp - p.fp) > 100.0
                 if huge:
                     _flush_run(run, run_w)
                     run = []
@@ -619,13 +620,13 @@ class Renderer:
         self._draw_cover_band(-2.4, False, c0, c0_in)
         _flush("rearcover")
 
-        # 4. hold bodies -------------------------------------------------
-        # The prefab stacks the black outline strips (``HoldLineRenderer/
-        # BlackLine 0..3``) *below* the theme-coloured body (``Color 1/2``).
-        # When two holds sit close together their colours fuse (the solid
-        # part is alpha 1, so overlaps replace instead of stacking) and the
-        # shared black edges disappear underneath the fill.  Two passes.
-        hold_bodies: list[tuple] = []
+        # 4. hold bodies (geometry only) ---------------------------------
+        # The prefab per hold note stacks: head background + black ring at the
+        # bottom, then the body strips (BlackLine under Color), then the white
+        # head core on top.  Notes are drawn in time order, so a later note's
+        # body/edges sit above an earlier note's fill.  Geometry is collected
+        # here; the quads are emitted in the note-head section per note.
+        hold_body_by_index: dict[int, tuple] = {}
         for note in chart.notes:
             if note.kind != NOTE_HOLD:
                 continue
@@ -653,17 +654,15 @@ class Renderer:
                 continue
             body_w = 0.192 * unit * scale
             edge_w = body_w * 0.25
-            hold_bodies.append(
-                (
-                    x,
-                    judge_y + y,
-                    judge_y + end_y,
-                    body_w,
-                    edge_w,
-                    _rgba(c1, body_fade),
-                    _rgba(c1_in, body_fade),
-                    body_fade,
-                )
+            hold_body_by_index[note.index] = (
+                x,
+                judge_y + y,
+                judge_y + end_y,
+                body_w,
+                edge_w,
+                _rgba(c1, body_fade),
+                _rgba(c1_in, body_fade),
+                body_fade,
             )
 
         def _hold_fill(rec) -> None:
@@ -709,13 +708,9 @@ class Renderer:
                         uv=(0.0, v0, 1.0, v1),
                     )
 
-        # 4a. black outline strips for every hold ...
-        for rec in hold_bodies:
-            _hold_edges(rec)
-        # 4b. ... then the coloured fills on top, so an edge crossing a
-        # neighbouring body ends up under the colour (device behaviour).
-        for rec in hold_bodies:
-            _hold_fill(rec)
+        # Hold bodies are drawn *after* the hold heads (device: the body layer
+        # sits above its own head, still below drag/tap), so the actual quads
+        # are emitted in the note-head section further down.
 
         # 6. note heads --------------------------------------------------
         # The prefab's visible layers come from a mask pass plus a fill pass:
@@ -728,9 +723,7 @@ class Renderer:
         # above hold).
         _flush("holds")
         drags: list[tuple] = []
-        hold_bgs: list[tuple] = []
-        hold_blacks: list[tuple] = []
-        hold_fills: list[tuple] = []
+        hold_notes: list[tuple] = []
         tap_bgs: list[tuple] = []
         tap_fills: list[tuple] = []
         for note in chart.notes:
@@ -771,9 +764,9 @@ class Renderer:
             if note.kind == NOTE_DRAG:
                 drags.append((x, sy, 0.60 * note_unit, fade))
             elif note.kind == NOTE_HOLD:
-                hold_bgs.append((x, sy, 0.48 * note_unit, fade))
-                hold_blacks.append((x, sy, 0.3264 * note_unit, fade))
-                hold_fills.append((x, sy, 0.2304 * note_unit, fade, None))
+                hold_notes.append(
+                    (x, sy, note_unit, fade, hold_body_by_index.get(note.index))
+                )
             else:
                 tap_bgs.append((x, sy, 0.48 * note_unit, fade))
                 tap_fills.append((x, sy, 0.2664 * note_unit, fade, (c1, c1_in)))
@@ -790,30 +783,39 @@ class Renderer:
                 mode=mode,
             )
 
-        # 6a. drag rings: lowest note layer (a hold head covers them).
-        for x, sy, d, fade in drags:
-            _head_quad(TEX_DRAG, x, sy, d, (1.0, 1.0, 1.0, fade), mode=0)
+        # 6b. one hold note, bottom to top: head background + black ring ->
+        # body (edges, then fill) -> white head core on top.  Notes are visited
+        # oldest first, so a later note's outline is not covered by an earlier
+        # note's body.
+        def _draw_hold_note(rec) -> None:
+            x, sy, note_unit, fade, body = rec
+            _head_quad(TEX_NOTEBG, x, sy, 0.48 * note_unit, (1.0, 1.0, 1.0, fade), mode=0)
+            if body is not None:
+                _hold_edges(body)
+                _hold_fill(body)
+            # The black ring hugs the white core and stays *above* the body, so
+            # the bar ends underneath the head's outline instead of crossing it.
+            _head_quad(TEX_CIRCLE, x, sy, 0.3264 * note_unit, (0.0, 0.0, 0.0, fade))
+            _head_quad(TEX_CIRCLE, x, sy, 0.2304 * note_unit, (1.0, 1.0, 1.0, fade))
 
-        # 6b. hold stack, bottom to top: white NoteBackground -> black ring ->
-        # white core.  The whole stack stays below every tap layer.
-        def _draw_hold_stack() -> None:
-            for x, sy, d, fade in hold_bgs:
-                _head_quad(TEX_NOTEBG, x, sy, d, (1.0, 1.0, 1.0, fade), mode=0)
-            for x, sy, d, fade in hold_blacks:
-                _head_quad(TEX_CIRCLE, x, sy, d, (0.0, 0.0, 0.0, fade))
-            for x, sy, d, fade, _col in hold_fills:
-                _head_quad(TEX_CIRCLE, x, sy, d, (1.0, 1.0, 1.0, fade))
+        # 6c. drag rings, above the hold stack (device: drag sits above hold).
+        def _draw_drag_rings() -> None:
+            for x, sy, d, fade in drags:
+                _head_quad(TEX_DRAG, x, sy, d, (1.0, 1.0, 1.0, fade), mode=0)
 
-        # 6c. tap stack, above the hold stack: white background -> theme core.
+        # 6d. tap stack, topmost: white background -> theme core.
         def _draw_tap_stack() -> None:
             for x, sy, d, fade in tap_bgs:
                 _head_quad(TEX_NOTEBG, x, sy, d, (1.0, 1.0, 1.0, fade), mode=0)
             for x, sy, d, fade, col in tap_fills:
                 _head_quad(TEX_CIRCLE, x, sy, d, _rgba(col[0], fade), _rgba(col[1], fade))
 
-        # Cross-type stacks do not interleave: drag < hold < tap, so a tap
-        # always wins over a hold (device: every tap layer is above hold).
-        _draw_hold_stack()
+        # Cross-type stacks do not interleave: hold < drag < tap.  Inside a
+        # hold note the white core sits on top of the body, and notes are drawn
+        # oldest first (a later hold's edges stay above an earlier hold's fill).
+        for rec in hold_notes:
+            _draw_hold_note(rec)
+        _draw_drag_rings()
         _draw_tap_stack()
         _flush("notes")
 
@@ -839,13 +841,12 @@ class Renderer:
                 alpha = 1.0
             else:
                 continue
+            # The ring uses the chart's judgeRingColor only — the line colour
+            # must not be mixed in (RizPlayer: "判定环直接使用谱面的环颜色，
+            # 轨道颜色不参与混合").  Mixing turned black rings yellow on charts
+            # whose lineColor keypoints differ from the ring colour.
             ring_col = color_at(line.ring_color, tick)
-            if ring_col is None:
-                continue
-            line_col = color_at(line.line_color, tick)
-            if line_col is not None and not (ring_col.a == 0 and _is_opaque_white(line_col)):
-                ring_col = ring_col.mix(line_col)
-            if ring_col.a == 0:
+            if ring_col is None or ring_col.a == 0:
                 continue
             # The 532px sprite is what the game look was calibrated on, so keep
             # it bit-identical at normal zoom.  Once the camera magnifies the

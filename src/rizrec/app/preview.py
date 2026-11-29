@@ -175,6 +175,7 @@ class PreviewGL(QOpenGLWidget):
         self.settings = RenderSettings()
         self.current_time = 0.0
         self.last_frame_ms = 0.0
+        self._last_paint: float | None = None
         self._presenter: _Presenter | None = None
         self._scene_fbo = None
         self._scene_tex = None
@@ -182,6 +183,17 @@ class PreviewGL(QOpenGLWidget):
         self._scene_ms_tex = None
         self._scene_size = (0, 0)
         self.aspect = 9.0 / 16.0
+        # MSAA level for the preview scene: 8x while paused (inspection),
+        # 4x while playing (an 8x buffer is fill-rate bound on Intel iGPUs and
+        # caps playback at ~45 fps).  Export always uses 8x.
+        self._msaa = 8
+
+    def set_msaa(self, samples: int) -> None:
+        if samples == self._msaa:
+            return
+        self._msaa = int(samples)
+        self._scene_size = (0, 0)  # force the scene FBO to be rebuilt
+        self.update()
 
     def initializeGL(self) -> None:
         self.ctx = moderngl.create_context(require=330)
@@ -200,8 +212,10 @@ class PreviewGL(QOpenGLWidget):
         self._scene_tex = self.ctx.texture((w, h), 4)
         self._scene_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
         self._scene_fbo = self.ctx.framebuffer([self._scene_tex])
-        if max_samples >= 4:
-            ms_samples = 8 if max_samples >= 8 else 4
+        override = os.environ.get("RIZREC_PREVIEW_MSAA")
+        wanted = self._msaa if override is None else int(override)
+        ms_samples = max(0, min(max_samples, wanted))
+        if ms_samples:
             self._scene_ms_tex = self.ctx.texture((w, h), 4, samples=ms_samples)
             self._scene_ms_fbo = self.ctx.framebuffer([self._scene_ms_tex])
         else:
@@ -272,12 +286,16 @@ class PreviewGL(QOpenGLWidget):
         self.ctx.blend_func = (moderngl.ONE, moderngl.ZERO)
         self.ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA)
         self.renderer.resize(w, h)
-        start = time.perf_counter()
+        now = time.perf_counter()
         self.renderer.render(self.current_time)
-        self.ctx.finish()
+        # No per-frame ctx.finish(): the resolve copy and the presenter draw are
+        # ordered on the GPU by GL itself, and forcing a full sync here made the
+        # GUI thread wait out the whole frame before Qt could run again.
         if self._scene_ms_fbo is not None:
             self.ctx.copy_framebuffer(self._scene_fbo, self._scene_ms_fbo)
-        self.last_frame_ms = (time.perf_counter() - start) * 1000.0
+        if self._last_paint is not None:
+            self.last_frame_ms = (now - self._last_paint) * 1000.0
+        self._last_paint = now
         if os.environ.get("RIZREC_DEBUG_SCENE"):
             data = self._scene_fbo.read(components=3)
             ww, hh = w, h
@@ -705,6 +723,9 @@ class PreviewWindow(QMainWindow):
         self.r_hud.currentIndexChanged.connect(self._on_hud)
 
         self.timer = QTimer(self)
+        # PreciseTimer keeps the 60 Hz tick from drifting (Qt's coarse timer
+        # has ~5% slack, which shows up as judder in the preview).
+        self.timer.setTimerType(Qt.PreciseTimer)
         self.timer.timeout.connect(self._tick)
         self.timer.start(16)
 
@@ -1707,6 +1728,8 @@ class PreviewWindow(QMainWindow):
         self._sfx_cursor = self._chart_time(self.current)
         self.playing = True
         self.play_btn.setText("暂停")
+        # 4x while moving (8x caps iGPU playback at ~45 fps), 8x when paused.
+        self.gl.set_msaa(4)
         self._dirty = True
 
     def _pause(self) -> None:
@@ -1720,6 +1743,8 @@ class PreviewWindow(QMainWindow):
         self.sfx.stop_all()
         self.playing = False
         self.play_btn.setText("播放")
+        # Back to 8x for still frames (export parity).
+        self.gl.set_msaa(8)
         self._dirty = True
 
     def _chart_time(self, t: float) -> float:
