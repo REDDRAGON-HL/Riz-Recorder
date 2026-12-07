@@ -330,22 +330,7 @@ class MeshBuilder:
         cap_start: bool = True,
         cap_end: bool = True,
     ) -> None:
-        """Unity LineRenderer strip emulation (numCornerVertices = 0).
-
-        The game feeds a sampled ``SetPositions`` array to the native
-        renderer, so the geometry is not a raster stroke: one cross-section is
-        emitted per submitted position, and it is emitted only when the *next*
-        position arrives.  Its normal is therefore the join of the previous
-        and current chords, the join is blended toward the intersection of the
-        two offset lines, and the miter length is capped by a chord length that
-        lags one more edge than the previous one:
-
-            cap = max(1, min(3, 3 * limit_chord / (4 * radius)))
-
-        Instant-x (ease 13/14) seams are not part of this strip: the game
-        draws those horizontal jumpers with a separate thin line, so the
-        renderer splits the run there and draws the jumper itself.
-        """
+        """Unity LineRenderer strip（numCornerVertices=0，逐位置截面 + miter 限幅）。"""
         n = len(xs)
         if n < 2:
             return
@@ -426,26 +411,42 @@ class MeshBuilder:
                 mode=2,
             )
 
-        if cap_start:
-            self.quad(
-                TEX_CIRCLE,
-                xs[0] - r,
-                ys[0] - r,
-                xs[0] + r,
-                ys[0] + r,
-                colors[0],
-                mode=1,
-            )
-        if cap_end:
-            self.quad(
-                TEX_CIRCLE,
-                xs[-1] - r,
-                ys[-1] - r,
-                xs[-1] + r,
-                ys[-1] + r,
-                colors[-1],
-                mode=1,
-            )
+        # Unity 的圆头帽是朝外半圆（numCapVertices=3），不是整圆。
+        if cap_start and len(xs) > 1:
+            dx = xs[0] - xs[1]
+            dy = ys[0] - ys[1]
+            length = (dx * dx + dy * dy) ** 0.5
+            if length > 1e-9:
+                self._half_cap(xs[0], ys[0], dx / length, dy / length, r, colors[0])
+        if cap_end and len(xs) > 1:
+            dx = xs[-1] - xs[-2]
+            dy = ys[-1] - ys[-2]
+            length = (dx * dx + dy * dy) ** 0.5
+            if length > 1e-9:
+                self._half_cap(xs[-1], ys[-1], dx / length, dy / length, r, colors[-1])
+
+    def _half_cap(
+        self,
+        cx: float,
+        cy: float,
+        nx: float,
+        ny: float,
+        r: float,
+        color,
+    ) -> None:
+        """Outward semicircular cap of radius ``r`` (flat side at the end)."""
+        tx, ty = -ny, nx
+        ax, ay = cx - r * tx, cy - r * ty
+        bx, by = cx + r * tx, cy + r * ty
+        ox, oy = r * nx, r * ny
+        self.quad4(
+            TEX_CIRCLE,
+            ((ax, ay), (bx, by), (bx + ox, by + oy), (ax + ox, ay + oy)),
+            ((0.0, 0.5), (1.0, 0.5), (1.0, 1.0), (0.0, 1.0)),
+            color,
+            None,
+            1,
+        )
 
     def circle(
         self,

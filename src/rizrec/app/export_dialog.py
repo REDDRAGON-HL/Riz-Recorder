@@ -32,8 +32,16 @@ from ..core.chart import load_chart
 from ..core.export import export_video
 from ..paths import resource_root
 from .library import ChartEntry, difficulty_of
+from .timefmt import TimeSpinBox
 
 ASSETS = str(resource_root() / "assets")
+
+
+def _range_duration(start: float, end: float) -> float:
+    """The dialog edits start/end; export_video takes a duration (0 = end)."""
+    if end <= 0.0:
+        return 0.0
+    return max(0.0, end - start)
 
 ASPECTS = {
     "9:16": (1080, 1920),
@@ -264,7 +272,7 @@ class ExportDialog(QDialog):
         self.width.setValue(int(d.get("width", 1080)))
         self.height.setValue(int(d.get("height", 1920)))
         self.fps = QSpinBox()
-        self.fps.setRange(30, 120)
+        self.fps.setRange(1, 2147483647)
         self.fps.setValue(int(d.get("fps", 60)))
         vf.addRow("比例", self.aspect)
         vf.addRow("宽", self.width)
@@ -329,24 +337,21 @@ class ExportDialog(QDialog):
         self.outro = QCheckBox("退出动画")
         self.intro.setChecked(bool(d.get("intro", True)))
         self.outro.setChecked(bool(d.get("outro", True)))
-        self.start = QDoubleSpinBox()
-        self.start.setRange(0.0, 9999.0)
-        self.start.setSingleStep(0.1)
-        self.start.setDecimals(2)
+        self.start = TimeSpinBox()
         self.start.setValue(float(d.get("start", 0.0)))
-        self.start.setSuffix(" s")
-        self.duration = QDoubleSpinBox()
-        self.duration.setRange(0.0, 9999.0)
-        self.duration.setSingleStep(0.1)
-        self.duration.setDecimals(2)
-        self.duration.setValue(float(d.get("duration", 0.0)))
-        self.duration.setSpecialValueText("到结尾")
-        self.duration.setSuffix(" s")
+        self.end = TimeSpinBox()
+        _dur = float(d.get("duration", 0.0))
+        self.end.setValue(self.start.value() + _dur if _dur > 0.0 else 0.0)
+        self.end.setSpecialValueText("到结尾")
         ef.addRow("HUD", self.hud)
-        ef.addRow(self.intro)
-        ef.addRow(self.outro)
+        anim_row = QHBoxLayout()
+        anim_row.setSpacing(16)
+        anim_row.addWidget(self.intro)
+        anim_row.addWidget(self.outro)
+        anim_row.addStretch(1)
+        ef.addRow(anim_row)
         ef.addRow("开始", self.start)
-        ef.addRow("时长", self.duration)
+        ef.addRow("结束", self.end)
         bottom.addWidget(extras, 1)
 
         out = QGroupBox("输出")
@@ -421,7 +426,7 @@ class ExportDialog(QDialog):
             "intro": self.intro.isChecked(),
             "outro": self.outro.isChecked(),
             "start": self.start.value(),
-            "duration": self.duration.value(),
+            "duration": _range_duration(self.start.value(), self.end.value()),
             "preset": self.preset.currentText().strip() or "veryfast",
             "encoder": self.encoder.currentText().strip() or "libx264",
             "out_dir": self.out_dir.text().strip() or os.path.join(os.getcwd(), "out"),

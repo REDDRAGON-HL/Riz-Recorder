@@ -9,7 +9,7 @@ from bisect import bisect_right
 
 import moderngl
 import numpy as np
-from PySide6.QtCore import QEvent, QRect, Qt, QTimer
+from PySide6.QtCore import QEvent, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (
@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QStackedWidget,
@@ -47,6 +48,7 @@ from ..core.render.renderer import RenderSettings, Renderer
 from ..paths import data_root, resource_root
 from .export_dialog import ExportDialog, ExportWorker
 from .library import ChartEntry, import_paths, match_cover
+from .timefmt import TimeSpinBox, fmt_time as _fmt_time
 
 ROOT = data_root()
 ASSETS = str(resource_root() / "assets")
@@ -67,6 +69,7 @@ QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }
 QLabel { color: #c8cfdd; }
 QLabel#muted { color: #7d8597; }
 QLabel#time { color: #aab3c5; font-family: Consolas, monospace; }
+QLabel#time:hover { color: #ffffff; }
 QPushButton { background: #262b36; border: 1px solid #343b49; border-radius: 6px;
     padding: 6px 10px; color: #e8e8ef; }
 QPushButton:hover { background: #303747; border-color: #465064; }
@@ -107,13 +110,32 @@ QLabel#appsub { color: #7d8597; font-size: 11px; }
 """
 
 
-def _fmt_time(seconds: float) -> str:
-    sign = "-" if seconds < 0 else ""
-    seconds = abs(seconds)
-    total_ms = int(round(seconds * 1000))
-    minutes, rem = divmod(total_ms, 60000)
-    secs, ms = divmod(rem, 1000)
-    return f"{sign}{minutes:02d}:{secs:02d}.{ms:03d}"
+def _range_duration(start: float, end: float) -> float:
+    """The UI edits start/end; the export API still takes a duration (0 = end)."""
+    if end <= 0.0:
+        return 0.0
+    return max(0.0, end - start)
+
+
+class _CopyLabel(QLabel):
+    """Monospace time label that copies its text to the clipboard on click."""
+
+    copied = Signal(str)
+
+    def __init__(self, text: str = "") -> None:
+        super().__init__(text)
+        self.setObjectName("time")
+        self.setTextInteractionFlags(Qt.NoTextInteraction)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("点击复制")
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        if event.button() == Qt.LeftButton:
+            text = self.text()
+            QApplication.clipboard().setText(text)
+            self.copied.emit(text)
+        super().mousePressEvent(event)
 
 
 class _Presenter:
@@ -387,7 +409,7 @@ class PreviewWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Riz Recorder")
-        self.resize(1120, 732)
+        self.resize(1120, 716)
         app = QApplication.instance()
         if app is not None:
             app.setStyleSheet(QSS)
@@ -582,7 +604,7 @@ class PreviewWindow(QMainWindow):
         self.r_h.setSingleStep(2)
         self.r_h.setValue(1920)
         self.r_fps = QSpinBox()
-        self.r_fps.setRange(30, 120)
+        self.r_fps.setRange(1, 2147483647)
         self.r_fps.setValue(60)
         self.r_color = QComboBox()
         self.r_color.addItem("full（4:2:0 全范围）", "full")
@@ -634,24 +656,20 @@ class PreviewWindow(QMainWindow):
         self.r_intro.setChecked(True)
         self.r_outro = QCheckBox("退出动画")
         self.r_outro.setChecked(True)
-        self.r_start = QDoubleSpinBox()
-        self.r_start.setRange(0.0, 9999.0)
-        self.r_start.setSingleStep(0.1)
-        self.r_start.setDecimals(2)
-        self.r_start.setSuffix(" s")
-        self.r_duration = QDoubleSpinBox()
-        self.r_duration.setRange(0.0, 9999.0)
-        self.r_duration.setSingleStep(0.1)
-        self.r_duration.setDecimals(2)
-        self.r_duration.setSuffix(" s")
-        self.r_duration.setSpecialValueText("到结尾")
+        self.r_start = TimeSpinBox()
+        self.r_end = TimeSpinBox()
+        self.r_end.setSpecialValueText("到结尾")
         ef.addRow("HUD", self.r_hud)
-        ef.addRow(self.r_intro)
-        ef.addRow(self.r_outro)
+        anim_row = QHBoxLayout()
+        anim_row.setSpacing(16)
+        anim_row.addWidget(self.r_intro)
+        anim_row.addWidget(self.r_outro)
+        anim_row.addStretch(1)
+        ef.addRow(anim_row)
         self.r_intro.toggled.connect(self._on_anim_toggle)
         self.r_outro.toggled.connect(self._on_anim_toggle)
         ef.addRow("开始", self.r_start)
-        ef.addRow("时长", self.r_duration)
+        ef.addRow("结束", self.r_end)
         self.status = QLabel("")
         self.status.setObjectName("muted")
         self.status.setWordWrap(True)
@@ -690,9 +708,17 @@ class PreviewWindow(QMainWindow):
         self.seek.valueChanged.connect(self._on_seek_changed)
         tl.addWidget(self.seek)
         info_row = QHBoxLayout()
-        self.time_label = QLabel("00:00.000 / 00:00.000")
-        self.time_label.setObjectName("time")
-        info_row.addWidget(self.time_label)
+        time_row = QHBoxLayout()
+        time_row.setSpacing(4)
+        self.cur_time = _CopyLabel(_fmt_time(0.0))
+        self.total_time = _CopyLabel(_fmt_time(0.0))
+        time_row.addWidget(self.cur_time, 0)
+        time_row.addWidget(QLabel("/"), 0)
+        time_row.addWidget(self.total_time, 0)
+        time_row.addStretch(1)
+        info_row.addLayout(time_row, 1)
+        for _label in (self.cur_time, self.total_time):
+            _label.copied.connect(lambda s: self.status.setText(f"已复制 {s}"))
         info_row.addWidget(QLabel("倍速"))
         self.rate_spin = QDoubleSpinBox()
         self.rate_spin.setRange(0.25, 2.0)
@@ -865,7 +891,9 @@ class PreviewWindow(QMainWindow):
             self.set_encoder.setCurrentText(d["encoder"])
             self.set_preset.setCurrentText(d["preset"])
             self.set_start.setValue(d["start"])
-            self.set_duration.setValue(d["duration"])
+            self.set_end.setValue(
+                0.0 if d["duration"] <= 0 else d["start"] + d["duration"]
+            )
             self.set_outdir.setText(d["out_dir"])
             self.set_ffmpeg_dir.setText(d.get("ffmpeg_dir", ""))
             self.set_copyright.setText(str(d.get("copyright", "")))
@@ -890,7 +918,9 @@ class PreviewWindow(QMainWindow):
             self.r_encoder.setCurrentText(d["encoder"])
             self.r_preset.setCurrentText(d["preset"])
             self.r_start.setValue(d["start"])
-            self.r_duration.setValue(d["duration"])
+            self.r_end.setValue(
+                0.0 if d["duration"] <= 0 else d["start"] + d["duration"]
+            )
             self.r_outdir.setText(d["out_dir"])
         finally:
             self._syncing = False
@@ -933,7 +963,7 @@ class PreviewWindow(QMainWindow):
             "copyright": self.set_copyright.text(),
             "lead_in": 0.0,
             "start": self.r_start.value(),
-            "duration": self.r_duration.value(),
+            "duration": _range_duration(self.r_start.value(), self.r_end.value()),
             "width": self.r_w.value(),
             "height": self.r_h.value(),
             "fps": self.r_fps.value(),
@@ -1059,7 +1089,7 @@ class PreviewWindow(QMainWindow):
         self.set_h.setSingleStep(2)
         self.set_h.setValue(1920)
         self.set_fps = QSpinBox()
-        self.set_fps.setRange(30, 120)
+        self.set_fps.setRange(1, 2147483647)
         self.set_fps.setValue(60)
         self.set_color = QComboBox()
         self.set_color.addItem("full（4:2:0 全范围）", "full")
@@ -1110,22 +1140,18 @@ class PreviewWindow(QMainWindow):
         self.set_intro.setChecked(True)
         self.set_outro = QCheckBox("退出动画")
         self.set_outro.setChecked(True)
-        self.set_start = QDoubleSpinBox()
-        self.set_start.setRange(0.0, 9999.0)
-        self.set_start.setSingleStep(0.1)
-        self.set_start.setDecimals(2)
-        self.set_start.setSuffix(" s")
-        self.set_duration = QDoubleSpinBox()
-        self.set_duration.setRange(0.0, 9999.0)
-        self.set_duration.setSingleStep(0.1)
-        self.set_duration.setDecimals(2)
-        self.set_duration.setSuffix(" s")
-        self.set_duration.setSpecialValueText("到结尾")
+        self.set_start = TimeSpinBox()
+        self.set_end = TimeSpinBox()
+        self.set_end.setSpecialValueText("到结尾")
         sef.addRow("HUD", self.set_hud)
-        sef.addRow(self.set_intro)
-        sef.addRow(self.set_outro)
+        set_anim_row = QHBoxLayout()
+        set_anim_row.setSpacing(16)
+        set_anim_row.addWidget(self.set_intro)
+        set_anim_row.addWidget(self.set_outro)
+        set_anim_row.addStretch(1)
+        sef.addRow(set_anim_row)
         sef.addRow("开始", self.set_start)
-        sef.addRow("时长", self.set_duration)
+        sef.addRow("结束", self.set_end)
         sleft.addWidget(s_extras)
         sleft.addStretch(1)
 
@@ -1343,7 +1369,7 @@ class PreviewWindow(QMainWindow):
             "intro": self.set_intro.isChecked(),
             "outro": self.set_outro.isChecked(),
             "start": self.set_start.value(),
-            "duration": self.set_duration.value(),
+            "duration": _range_duration(self.set_start.value(), self.set_end.value()),
             "bitrate": self.set_bitrate.value(),
             "crf": self.set_crf.value(),
             "preset": self.set_preset.currentText().strip() or "veryfast",
@@ -1696,7 +1722,8 @@ class PreviewWindow(QMainWindow):
         self._anchor_t = t
         self._anchor_wall = time.monotonic()
         self.gl.set_time(t)
-        self.time_label.setText(f"{_fmt_time(t)} / {_fmt_time(self.duration)}")
+        self.cur_time.setText(_fmt_time(t))
+        self.total_time.setText(_fmt_time(self.duration))
 
     def toggle_play(self) -> None:
         if self.playing:
@@ -1822,7 +1849,8 @@ class PreviewWindow(QMainWindow):
             self._updating_slider = True
             self.seek.setValue(int(t * 1000))
             self._updating_slider = False
-            self.time_label.setText(f"{_fmt_time(t)} / {_fmt_time(self.duration)}")
+            self.cur_time.setText(_fmt_time(t))
+            self.total_time.setText(_fmt_time(self.duration))
             self._dirty = True
         if self._dirty:
             self.gl.update()

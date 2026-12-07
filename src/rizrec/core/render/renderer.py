@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import bisect
 import math
+import struct
 from dataclasses import dataclass
 
 import moderngl
@@ -71,15 +72,43 @@ def _rgba(c: Color, alpha: float = 1.0):
     return (c.r / 255.0, c.g / 255.0, c.b / 255.0, c.a / 255.0 * alpha)
 
 
-def _curve_stride(p, q, window_speed: float) -> int:
-    """Sampling step the game uses for one chart segment.
+def _tint(c: Color, alpha: float):
+    """Ring sprite tint: rgb from the colour, alpha supplied separately."""
+    return (c.r / 255.0, c.g / 255.0, c.b / 255.0, alpha)
 
-    ``LineControl.SetDynamicLines`` picks the step from the segment's length
-    in scene units (constants 20/10/5/2/1; moving canvases use a looser set).
-    The step matters: Unity's strip turns each submitted position into a
-    cross-section whose miter limit depends on the previous chord, so the
-    same curve with a different step has a different seam width.
-    """
+
+def _f32(v: float) -> float:
+    """Round to single precision (native tick comparisons)."""
+    try:
+        return struct.unpack("<f", struct.pack("<f", v))[0]
+    except (OverflowError, struct.error):
+        return v
+
+
+def _ring_color_at(events, tick: float):
+    """SetRing semantics: a key applies once tick has passed it, so an exact
+    key tick keeps the previous key's ``endColor``."""
+    if not events:
+        return None
+    if len(events) > 1:
+        t = _f32(tick)
+        lo, hi = 0, len(events)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if _f32(events[mid].time) < t:
+                lo = mid + 1
+            else:
+                hi = mid
+        if lo < len(events) and _f32(events[lo].time) == t:
+            key = events[max(0, lo - 1)]
+            if lo == 0 or abs(_f32(t - _f32(key.time))) <= 1e-6:
+                return key.start
+            return key.end
+    return color_at(events, tick)
+
+
+def _curve_stride(p, q, window_speed: float) -> int:
+    """Native sampling step (20/10/5/2/1) for one chart segment."""
     length = math.hypot((q.x - p.x) * 5.625, window_speed * (q.fp - p.fp))
     if p.canvas != q.canvas:
         if length < 0.5:
@@ -332,12 +361,8 @@ class Renderer:
 
         # 2. line bodies ------------------------------------------------
         line_w = max(0.5, 0.045 * unit * scale)
-        ring_segments: list[tuple] = []
         top_cull = judge_y - h * 1.5
-        # The game only draws judged-line geometry inside a floor window
-        # around the judge line (~8 units ahead / 3 behind), evaluated per
-        # canvas.  This is what keeps cross-canvas lines from leaking onto
-        # the playfield.
+        # 判定线只在画布 floor 窗口内绘制（前 8 / 后 3 单位）。
         window_speed = ((st.speed - 1.0) / 9.0) * 7.0 + 6.0
         if not math.isfinite(window_speed) or window_speed <= 0.0:
             window_speed = self.real_speed * 10.0
@@ -437,10 +462,6 @@ class Renderer:
                 x2, y2 = proj[i + 1]
                 lc1, lc2 = _rgba(colors[i]), _rgba(colors[i + 1])
                 screen = not (max(y1, y2) < top_cull or min(y1, y2) > h)
-                if screen:
-                    # Rings keep the old screen-space culling; the floor
-                    # window only gates the line bodies.
-                    ring_segments.append((line, p, q, x1, y1, x2, y2))
 
                 if outer is None:
                     visible = screen
@@ -478,13 +499,7 @@ class Renderer:
                     mesh.quad(TEX_CIRCLE, x1 - r, y1 - r, x1 + r, y1 + r, lc1, mode=1)
                     continue
 
-                # Only backdrop walls are truly huge; Quaoar runs on canvases
-                # whose normal floors are >1000, so span (not absolute fp)
-                # decides.  The span is only meaningful inside one canvas: a
-                # cross-canvas segment mixes two independent floor bases, so
-                # its fp difference says nothing about the on-screen length
-                # (the game just draws the chord between the two projected
-                # endpoints).
+                # 静态线墙：同一画布内 fp 跨度 >100（跨画布不算）。
                 huge = p.canvas == q.canvas and abs(q.fp - p.fp) > 100.0
                 if huge:
                     _flush_run(run, run_w)
@@ -531,12 +546,7 @@ class Renderer:
                 px = x1 + (x2 - x1) * frm
                 endx = x1 + (x2 - x1) * to
 
-                # easeZero/easeOne instant jumps are a separate thin
-                # horizontal line in the game, not part of the 0.045 ribbon.
-                # Draw that jumper from the previous body's x to this body's
-                # x, then start a fresh body at the new x so the ribbon never
-                # spans the jump.  This also works when the previous body was
-                # culled, which is the first seam of a staircase section.
+                # ease13/14 跳变是一条独立细线，run 在接缝处断开。
                 src_x = None
                 if prev_ease == 13 and i > 0:
                     src_x = proj[i - 1][0]
@@ -553,24 +563,14 @@ class Renderer:
                     run_cap_start = False
                     merge = True
 
-                # The game's SetDynamicLines tessellates each chart segment by
-                # length (stride 20/10/5/2/1).  Unity then builds one
-                # cross-section per submitted position, so the chord lengths
-                # decide the join normal at every seam.  Reproduce the same
-                # positions instead of resampling at a fixed 100 steps.
+                # 按原生步长采样（20/10/5/2/1），与 Unity 截面一一对应。
                 stride = _curve_stride(p, q, window_speed) if (merge or not affine) else 1
                 if affine and not merge:
-                    # A one-segment renderer is a straight leg (native
-                    # fillStraightJudgedLine): easeZero/One contribute no
-                    # interior positions of their own.
                     _flush_run(run, run_w, cap_start=run_cap_start)
                     run_w = seg_w
                     run = [(px, y1, lc1), (endx, y2, lc2)]
                     run_cap_start = True
                 elif affine:
-                    # Merged run: keep native-length chords at both sides of
-                    # every join, so a shifted cross-section cannot taper an
-                    # entire straight leg.
                     if abs(run[-1][0] - px) > 1e-9 or abs(run[-1][1] - y1) > 1e-9:
                         run.append((px, y1, lc1))
                     last = ((100 - 1) // stride) * stride
@@ -621,11 +621,6 @@ class Renderer:
         _flush("rearcover")
 
         # 4. hold bodies (geometry only) ---------------------------------
-        # The prefab per hold note stacks: head background + black ring at the
-        # bottom, then the body strips (BlackLine under Color), then the white
-        # head core on top.  Notes are drawn in time order, so a later note's
-        # body/edges sit above an earlier note's fill.  Geometry is collected
-        # here; the quads are emitted in the note-head section per note.
         hold_body_by_index: dict[int, tuple] = {}
         for note in chart.notes:
             if note.kind != NOTE_HOLD:
@@ -708,19 +703,7 @@ class Renderer:
                         uv=(0.0, v0, 1.0, v1),
                     )
 
-        # Hold bodies are drawn *after* the hold heads (device: the body layer
-        # sits above its own head, still below drag/tap), so the actual quads
-        # are emitted in the note-head section further down.
-
         # 6. note heads --------------------------------------------------
-        # The prefab's visible layers come from a mask pass plus a fill pass:
-        # the mask layers (tap/hold NoteBackground, the hold black ring, the
-        # drag circle) are written first and the theme-coloured fills on top,
-        # so an outline that crosses a neighbouring note ends up underneath
-        # its colour — the same rule as the hold body (§19).  Across note
-        # types the stacks do not interleave: drag is lowest, then the whole
-        # hold stack, then the whole tap stack (device: every tap layer sits
-        # above hold).
         _flush("holds")
         drags: list[tuple] = []
         hold_notes: list[tuple] = []
@@ -783,10 +766,7 @@ class Renderer:
                 mode=mode,
             )
 
-        # 6b. one hold note, bottom to top: head background + black ring ->
-        # body (edges, then fill) -> white head core on top.  Notes are visited
-        # oldest first, so a later note's outline is not covered by an earlier
-        # note's body.
+        # 6b. hold note：头背景+黑环 → 身体（边、填充）→ 白色核心。
         def _draw_hold_note(rec) -> None:
             x, sy, note_unit, fade, body = rec
             _head_quad(TEX_NOTEBG, x, sy, 0.48 * note_unit, (1.0, 1.0, 1.0, fade), mode=0)
@@ -821,37 +801,69 @@ class Renderer:
 
         # 7. judge rings (above the notes) --------------------------------
         ring_r = 0.3125 * unit * scale
-        for line, p, q, x1, y1, x2, y2 in ring_segments:
-            if p.time == q.time:
-                if not (p.time <= tick < p.time + 0.4):
-                    continue
-                prog = (tick - p.time) / 0.4
-                rx = x1 + (x2 - x1) * prog
-                alpha = max(0.0, 1.0 - prog)
-            elif p.time <= tick < q.time:
-                if x1 == x2:
-                    rx = x1
-                elif y1 == y2:
-                    prog = (tick - p.time) / (q.time - p.time)
-                    rx = x1 + (x2 - x1) * ease(p.ease, prog)
-                else:
-                    # The ring sits where the line crosses the judge line.
-                    # `proj` is in screen space; convert to judge-relative.
-                    rx = x1 + (x2 - x1) * ease(p.ease, (judge_y - y1) / (y2 - y1))
-                alpha = 1.0
-            else:
+        timing = chart.timing
+        # Reverse-flow canvases at this instant: index -> current floor.
+        rev_floor: dict[int, float] = {}
+        for canvas in chart.canvases:
+            if not canvas.speed_values:
                 continue
-            # The ring uses the chart's judgeRingColor only — the line colour
-            # must not be mixed in (RizPlayer: "判定环直接使用谱面的环颜色，
-            # 轨道颜色不参与混合").  Mixing turned black rings yellow on charts
-            # whose lineColor keypoints differ from the ring colour.
-            ring_col = color_at(line.ring_color, tick)
+            si = bisect.bisect_right(canvas.speed_times, time_seconds) - 1
+            if si < 0:
+                si = 0
+            if canvas.speed_values[si] < 0.0:
+                rev_floor[canvas.index] = canvas.floor_at(time_seconds)
+        for line in chart.lines:
+            pts = line.points
+            if not pts or not line.ring_color:
+                continue
+            rx = None
+            if pts[0].time <= tick <= pts[-1].time:
+                idx = bisect.bisect_right(line.times, tick)
+                if idx <= 0 or idx >= len(pts):
+                    continue
+                p, q = pts[idx - 1], pts[idx]
+                p_sec = timing.tick_to_seconds(p.time)
+                q_sec = timing.tick_to_seconds(q.time)
+                if time_seconds < p_sec or time_seconds > q_sec:
+                    continue
+                span = q_sec - p_sec
+                ratio = (time_seconds - p_sec) / span if abs(span) > 1e-12 else 0.0
+                ev = ease(p.ease, ratio)
+                cp0 = cpos.get(p.canvas)
+                cp1 = cpos.get(q.canvas)
+                if cp0 is None or cp1 is None:
+                    continue
+                x0 = half_w + p.x * scale * field_w + cp0[0]
+                x1 = half_w + q.x * scale * field_w + cp1[0]
+                rx = x0 + (x1 - x0) * ev
+            else:
+                # 倒流：负速度画布把还没开始/已结束的线扫过判定线时，在穿越点补环。
+                if not rev_floor:
+                    continue
+                for a, b in zip(pts, pts[1:]):
+                    floor = rev_floor.get(a.canvas)
+                    if floor is None or a.canvas != b.canvas:
+                        continue
+                    if not (min(a.fp, b.fp) <= floor <= max(a.fp, b.fp)):
+                        continue
+                    if abs(b.fp - a.fp) <= 1e-9:
+                        continue
+                    cp = cpos.get(a.canvas)
+                    if cp is None:
+                        continue
+                    ev = ease(a.ease, (floor - a.fp) / (b.fp - a.fp))
+                    x0 = half_w + a.x * scale * field_w + cp[0]
+                    x1 = half_w + b.x * scale * field_w + cp[0]
+                    rx = x0 + (x1 - x0) * ev
+                    break
+                if rx is None:
+                    continue
+            # 环色只取 judgeRingColor，不混线色。
+            ring_col = _ring_color_at(line.ring_color, tick)
             if ring_col is None or ring_col.a == 0:
                 continue
-            # The 532px sprite is what the game look was calibrated on, so keep
-            # it bit-identical at normal zoom.  Once the camera magnifies the
-            # ring past native resolution its soft edge turns into a blur, so
-            # cross-fade to the analytic (shader) ring over 520..760 px.
+            alpha = ring_col.a / 255.0
+            # 520px 以下用贴图环，520→760px 交叉到解析环。
             ring_px = ring_r * 2.0
             blend = (ring_px - 520.0) / 240.0
             blend = 0.0 if blend < 0.0 else (1.0 if blend > 1.0 else blend)
@@ -862,7 +874,7 @@ class Renderer:
                     judge_y - ring_r,
                     rx + ring_r,
                     judge_y + ring_r,
-                    _rgba(ring_col, alpha * (1.0 - blend)),
+                    _tint(ring_col, alpha * (1.0 - blend)),
                     mode=1,
                 )
             if blend > 0.0:
@@ -872,7 +884,7 @@ class Renderer:
                     judge_y - ring_r,
                     rx + ring_r,
                     judge_y + ring_r,
-                    _rgba(ring_col, alpha * blend),
+                    _tint(ring_col, alpha * blend),
                     mode=3,
                 )
         _flush("rings")
@@ -938,13 +950,8 @@ class Renderer:
         card = self.card
         card.begin()
         if st.hud_mode == "full":
-            # t=0 is the moment the intro card's white sheet is gone: the
-            # slide starts there (from +190), while the CanvasGroup fade
-            # started 0.35 s earlier behind the card (hud_fade handles it).
-            # Without intro the HUD is simply static.
+            # 无 intro 时 HUD 静止；有 intro 时入场跟关卡时间轴（不受谱面 offset 影响）。
             if st.intro:
-                # The entrance belongs to the level-start timeline (card and
-                # music), not to chart time: a chart offset must not shift it.
                 hud_t = raw_time - (-st.intro_preroll + watch.INTRO_TOTAL)
             else:
                 hud_t = 10.0
