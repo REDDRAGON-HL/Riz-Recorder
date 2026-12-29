@@ -1,20 +1,4 @@
-"""Rizline watch card: the white level-intro / level-outro overlay.
-
-The card is the "接下来 / 请观赏" screen the mobile game shows before a level
-starts and again when the song ends.  Geometry is expressed in the game's
-1080x1920 design units (the values match the Android 2.8.0 prefab); the
-animation curves were fitted to the ``16-9_LAIGN_IN.mp4`` device capture and
-the node times are tuned to the user's judgement of the real game (HANDOFF
-§14.2):
-
-* intro: the card holds, the content slides off the top while the white
-  sheet fades out, both ending together (node times in the constants below);
-* outro: the sheet fades in and the badge drops in from above over 1.70 s,
-  fired at ``max(audio - 0.1, last note)`` like the reference player.
-
-The card is a screen-space overlay, so it is drawn in pixels after the
-playfield, the same way the game draws its UI canvas on top.
-"""
+"""Android 2.8.0 white card, from opened intro to centered outro."""
 
 from __future__ import annotations
 
@@ -36,27 +20,38 @@ in vec4 in_col;
 uniform vec2 u_res;
 out vec2 v_uv;
 out vec4 v_col;
+out vec2 v_pos;
 void main() {
     vec2 ndc = vec2(in_pos.x / u_res.x * 2.0 - 1.0,
                     1.0 - in_pos.y / u_res.y * 2.0);
     gl_Position = vec4(ndc, 0.0, 1.0);
     v_uv = in_uv;
     v_col = in_col;
+    v_pos = in_pos;
 }
 """
 
 _CARD_FRAG = """#version 330 core
 uniform sampler2D u_tex;
+uniform vec4 u_circle;
 in vec2 v_uv;
 in vec4 v_col;
+in vec2 v_pos;
 out vec4 frag;
 void main() {
     frag = texture(u_tex, v_uv) * v_col;
+    if (u_circle.z > 0.0) {
+        float r = length(v_pos - u_circle.xy);
+        float d = r - u_circle.z;
+        if (u_circle.w > 0.0) d = max(d, u_circle.w - r);
+        frag.a *= clamp(0.5 - d, 0.0, 1.0);
+    }
 }
 """
 
 _CARD_FMT = "2f 2f 4f"
 _CARD_ATTRS = ("in_pos", "in_uv", "in_col")
+_NO_CLIP = (0.0, 0.0, 0.0, 0.0)
 
 
 class CardBatch:
@@ -73,17 +68,23 @@ class CardBatch:
         self.verts = array("f")
         self.buf = ctx.buffer(reserve=1 << 16)
         self.vao = ctx.vertex_array(self.prog, [(self.buf, _CARD_FMT, *_CARD_ATTRS)])
-        self._groups: list[tuple[Texture, list[float]]] = []
+        self._groups: list[tuple[Texture, tuple[float, float, float, float], list[float]]] = []
+
+    def release(self) -> None:
+        self.vao.release()
+        self.buf.release()
+        self.prog.release()
 
     def begin(self) -> None:
         self._groups = []
 
     def quad(self, tex: Texture, x0: float, y0: float, x1: float, y1: float,
-             color, uv: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)) -> None:
+             color, uv: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0), *,
+             clip: tuple[float, float, float, float] = _NO_CLIP) -> None:
         u0, v0, u1, v1 = uv
-        if not self._groups or self._groups[-1][0] is not tex:
-            self._groups.append((tex, []))
-        verts = self._groups[-1][1]
+        if not self._groups or self._groups[-1][0] is not tex or self._groups[-1][1] != clip:
+            self._groups.append((tex, clip, []))
+        verts = self._groups[-1][2]
         for (px, py, tu, tv) in (
             (x0, y0, u0, v0), (x1, y0, u1, v0), (x1, y1, u1, v1),
             (x0, y0, u0, v0), (x1, y1, u1, v1), (x0, y1, u0, v1),
@@ -96,7 +97,8 @@ class CardBatch:
         self.prog["u_res"].value = (float(width), float(height))
         self.ctx.enable(moderngl.BLEND)
         self.ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA)
-        for tex, verts in self._groups:
+        for tex, clip, verts in self._groups:
+            self.prog["u_circle"].value = clip
             data = array("f", verts)
             self.buf.orphan(max(1 << 16, len(data) * 4))
             self.buf.write(data.tobytes())
@@ -157,70 +159,61 @@ TEXT_ADJ_TITLE = -2.0
 TEXT_ADJ_ARTIST = -3.0
 
 # ---------------------------------------------------------------------------
-# timing (device capture `23-26-20`, frame by frame)
+# timing from PE's level4 CutIn state 1 (fully opened card)
+INTRO_HOLD = 0.8
+INTRO_RISE_DURATION = 1.7
+INTRO_FADE_START = 1.3
+INTRO_FADE_DURATION = 1.2
+INTRO_CONTENT_TOTAL = 2.5
+# State 1 to audio zero, calibrated from the continuous NSG PE capture.
+INTRO_PREROLL = 4.75
+# Treat the HUD Canvas start as state 1 for the calibrated preview timeline.
+INTRO_HUD_START = 2.3
+INTRO_PAUSE_HINT_START = 3.1
 
-# The card holds, then the content slides up 1920 design px (bezier ease-in)
-# while the white sheet dissolves as (1 - x)^2, roughly together.
-# NOTE: this shape is what the user confirmed; the prefab's own `CutIn`
-# LocalMove (0.8 s / 1.7 s AnimationCurve) and a fit to the badge positions
-# both disagree with the capture and with the user's judgement - do not "fix"
-# it back from the prefab without new game-side evidence.
-#
-# Node times are set directly from the user's frame instructions (60 fps):
-#
-# | pass                     | static hold | slide end | white fade        | HUD anchor |
-# |--------------------------|-------------|-----------|-------------------|------------|
-# | pre-feedback             | 1.0000      | 3.2000    | 1.9500-3.2000     | 3.2000     |
-# | +10f start / +5f end     | 1.1667      | 3.2833    | 2.1167-3.2833     | 3.2000     |
-# | fix -15f                 | 1.1667      | 3.0333    | 2.1167-3.0333     | 3.2000     |
-# | -17f (tail)              | 1.1667      | 3.0000    | 1.8333-3.0000     | 3.2000     |
-# | white back / -1f / -2f   | 1.1667      | 2.9833    | 2.1167-2.9667     | 2.9167     |
-# | +5f HUD                  | 1.1667      | 2.9833    | 2.1167-2.9667     | 3.0000     |
-# | +8f white start (now)    | 1.1667      | 2.9833    | 2.2500-2.9667     | 3.0000     |
-#
-# The slide's end node is one frame before 3.0.  The HUD anchor is
-# 3.20 - 17f + 5f = 3.0, i.e. it starts exactly when the sheet is gone, so its
-# own fade-in is visible instead of happening behind the white.
-# Node times only affect node times: the video length comes from the segment
-# and the lead-in.  The white curve history is documented at INTRO_FADE_POW.
-INTRO_HOLD = 1.0 + 10.0 / 60.0                     # 1.1667 s static
-INTRO_END = 3.0 - 1.0 / 60.0                       # 2.9833 s slide end
-INTRO_RISE_DURATION = INTRO_END - INTRO_HOLD       # 1.8167 s
-INTRO_FADE_START = 2.1167 + 8.0 / 60.0             # 2.2500 s: starts 8 f later
-INTRO_FADE_END = 3.0 - 2.0 / 60.0                  # 2.9667 s (end node untouched)
-INTRO_FADE_DURATION = INTRO_FADE_END - INTRO_FADE_START  # 0.7167 s
-# Curve history (user iterated on the white sheet alone):
-#   1 - x^3.5  held it near-opaque until the last few frames -> "应该更快变淡"
-#   1 - x^1.5  -> "消失再快点"
-#   (1 - x)^2  -> "又太早了，大概要晚 8 帧才启动" (so the fade START moved from
-#                 2.1167 to 2.2500; the end node, the slide and the HUD anchor
-#                 were untouched, window 0.7167 s)
-#   1 - x^1.0  -> "曲线不对，现在太快了" (the (1 - x)^2 shape dropped the first
-#                 half too hard; linear was still judged fast)
-#   1 - x^1.5  -> "还是快了点"
-#   1 - x^2.0  -> "还是快了"
-#   -> 1 - x^2.5 (now): single knob.  Larger POW holds the sheet at opaque
-#      longer, smaller dims it sooner; the window never changes.
-INTRO_FADE_POW = 2.5    # bigger = sheet stays whiter longer (1.0 = linear)
-INTRO_TOTAL = 3.20 - 12.0 / 60.0   # 3.0000 s: HUD entrance anchor (-17f +5f)
-INTRO_CONTENT_TOTAL = max(INTRO_END, INTRO_FADE_END) + 1 / 60.0
-INTRO_PREROLL = 5.15 + 2.0 / 60.0  # device capture 5.15 + 2 frames (user: chart a bit later)
+# Android NormalModeController/CutInPanel; omit the return to song selection.
+OUTRO_TOTAL = 1.7
+AP_REVEAL_START = 3.51
+AP_OUTRO_TOTAL = 4.07
+AP_REVEAL_DURATION = AP_OUTRO_TOTAL - AP_REVEAL_START
+AP_SOUND_OFFSET = 0.02  # Original WAV start relative to the first visible retreat frame.
+OUTRO_LEAD = 0.1
+OUTRO_AUDIO_FADE_END = 1.5
+OUTRO_AUDIO_FALLOFF = 2.5
 
-# Outro card: white sheet 2p - p^2, badge drops in from above with the
-# RizPlayer bezier over 1.7 s, then holds 1.0 s.
-# Reference (参考/RizPlayer-main resources/js/player.js):
-#   * `tryNativeWatchOutro` fires the card at the first frame where
-#     `t > audioDuration - 0.1` AND `t >= notesEnd` (last note / hold tail);
-#   * `WATCH_OUTRO = 1.7` — the card scene is 1.7 s and the export ends there;
-#   * the music is faded with `(2.5 - elapsed) / 2.5` for 1.5 s from the trigger.
-OUTRO_DURATION = 1.70
-OUTRO_TOTAL = OUTRO_DURATION
-OUTRO_LEAD = 0.10
+
+def outro_duration(hud_mode: str) -> float:
+    return AP_OUTRO_TOTAL if hud_mode == "full" else OUTRO_TOTAL
+
+
+def ap_sound_start(outro_start: float | None, hud_mode: str) -> float | None:
+    return outro_start + AP_SOUND_OFFSET if outro_start is not None and hud_mode == "full" else None
+
+
+def natural_outro_start(clip_length: float, notes_end: float, chart_shift: float = 0.0) -> float:
+    """Use the last scheduled auto judgement instead of PE's live judgement queues."""
+    return max(0.0, clip_length - OUTRO_LEAD, notes_end + chart_shift)
+
+
+def outro_audio_gain(elapsed: np.ndarray) -> np.ndarray:
+    return np.where(elapsed < 0.0, 1.0, np.where(
+        elapsed <= OUTRO_AUDIO_FADE_END, 0.5 * (1.0 - elapsed / OUTRO_AUDIO_FALLOFF), 0.0,
+    )).astype(np.float32)
 
 
 # cubic-bezier easings used by the game (same control points RizPlayer found)
 _EASE_IN = (0.52957356, 0.00243309, 0.95873449, 0.01946477)
 _EASE_OUT = (0.105226964, 0.91727496, 0.151306748, 1.0)
+_EASE_HUD = (0.00106382952, 0.5003141083, 0.0, 0.999999644)
+_FADE_OUT_TABLE = tuple(1.0 - (k / 100.0)**5 for k in range(101))
+_HUD_FADE_TABLE = tuple(2.0 * (k / 100.0)**2 if k < 50 else
+                        1.0 - 2.0 * (1.0 - k / 100.0)**2 for k in range(101))
+
+
+def _tween_sample(table: tuple[float, ...], progress: float) -> float:
+    x = min(100.0, max(0.0, progress * 100.0))
+    i = min(99, int(x))
+    return table[i] + (table[i + 1] - table[i]) * (x - i)
 
 
 def _bezier_point(t: float, ax: float, ay: float, bx: float, by: float) -> float:
@@ -253,8 +246,10 @@ def intro_rise(elapsed: float, scale: float) -> float:
     """How far the card content has slid up, in pixels."""
     if elapsed <= INTRO_HOLD:
         return 0.0
-    x = min(1.0, (elapsed - INTRO_HOLD) / INTRO_RISE_DURATION)
-    return 1920.0 * scale * bezier(x, *_EASE_IN)
+    x = (elapsed - INTRO_HOLD) / INTRO_RISE_DURATION
+    # Unity's first AnimationCurve key is at 0.0013771, not 0.
+    first_key = 0.0013771057
+    return 1920.0 * scale * bezier((x - first_key) / (1.0 - first_key), *_EASE_IN)
 
 
 def intro_sheet_alpha(elapsed: float) -> float:
@@ -263,11 +258,19 @@ def intro_sheet_alpha(elapsed: float) -> float:
         return 1.0
     if x >= 1.0:
         return 0.0
-    return 1.0 - x ** INTRO_FADE_POW
+    return _tween_sample(_FADE_OUT_TABLE, x)
+
+
+def intro_hud_alpha(elapsed: float) -> float:
+    return _tween_sample(_HUD_FADE_TABLE, elapsed)
+
+
+def intro_hud_offset(elapsed: float) -> float:
+    return 960.0 * (1.0 - bezier(elapsed / 0.75, *_EASE_HUD))
 
 
 def outro_progress(elapsed: float) -> float:
-    return max(0.0, min(1.0, elapsed / OUTRO_DURATION))
+    return max(0.0, min(1.0, elapsed / OUTRO_TOTAL))
 
 
 def outro_sheet_alpha(elapsed: float) -> float:
@@ -275,7 +278,7 @@ def outro_sheet_alpha(elapsed: float) -> float:
     return 2.0 * p - p * p
 
 
-def outro_badge_offset(elapsed: float, scale: float, height: float) -> float:
+def outro_badge_offset(elapsed: float, scale: float) -> float:
     """Pixel offset of the badge centre from the screen centre."""
     p = outro_progress(elapsed)
     return 2000.0 * scale * bezier(p, *_EASE_OUT) - 2000.0 * scale
@@ -535,17 +538,16 @@ class WatchCard:
         pill_tex = self.pill_texture()
         atlas = self.assets.atlas_texture()
         sheet = intro_sheet_alpha(elapsed)
-        if sheet <= 0.001:
-            return
-        card.quad(self.assets.white, 0.0, 0.0, self.width, self.height,
-                  (1.0, 1.0, 1.0, sheet))
+        if sheet > 0.0:
+            card.quad(self.assets.white, 0.0, 0.0, self.width, self.height,
+                      (1.0, 1.0, 1.0, sheet))
         rise = intro_rise(elapsed, s)
         cy = self.cy - rise
         badge_px = RIM_D * s
         card.quad(badge, self.cx - badge_px / 2.0, cy - badge_px / 2.0,
                   self.cx + badge_px / 2.0, cy + badge_px / 2.0, (1.0, 1.0, 1.0, 1.0))
-        text_col = _rgba_f(TEXT_COLOR, sheet)
-        fade_col = text_col
+        text_col = _rgba_f(TEXT_COLOR, 1.0)
+        fade_col = _rgba_f(TEXT_COLOR, sheet)
         if self._lines.get("next") is not None:
             self._text_center(card, atlas, self._lines["next"], self.cx,
                               cy + (NEXT_DY + TEXT_ADJ_NEXT) * s, text_col)
@@ -598,7 +600,7 @@ class WatchCard:
             )
 
     def draw_outro(self, card: CardBatch, elapsed: float, accent: tuple[int, int, int],
-                   cover_path: str) -> None:
+                   cover_path: str, *, play: bool = False) -> None:
         s = self.scale
         badge = self.badge_texture(accent, cover_path)
         sheet = outro_sheet_alpha(elapsed)
@@ -607,7 +609,9 @@ class WatchCard:
         card.quad(self.assets.white, 0.0, 0.0, self.width, self.height,
                   (1.0, 1.0, 1.0, sheet))
         badge_px = RIM_D * s
-        cy = self.cy + outro_badge_offset(elapsed, s, self.height)
+        # In the AP capture the cover enters before the rest of the white card settles.
+        cover_elapsed = elapsed + 0.10 if play else elapsed
+        cy = self.cy + outro_badge_offset(cover_elapsed, s)
         card.quad(badge, self.cx - badge_px / 2.0, cy - badge_px / 2.0,
                   self.cx + badge_px / 2.0, cy + badge_px / 2.0, (1.0, 1.0, 1.0, 1.0))
     # -- primitives ------------------------------------------------------

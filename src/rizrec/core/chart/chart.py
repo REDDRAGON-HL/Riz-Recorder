@@ -9,6 +9,7 @@ The format is the in-game chart JSON (``fileVersion`` 0):
 from __future__ import annotations
 
 import bisect
+import heapq
 import json
 import math
 import os
@@ -164,7 +165,7 @@ def color_at(events: Sequence[ColorKeyPoint], tick: float) -> Color | None:
         return events[0].start
     if tick >= events[-1].time:
         return events[-1].start
-    i = bisect.bisect_right([e.time for e in events], tick) - 1
+    i = bisect.bisect_right(getattr(events, "times", None) or [e.time for e in events], tick) - 1
     if i < 0:
         return events[0].start
     seg = events[i]
@@ -358,7 +359,17 @@ def _keypoints(raw: Iterable[dict], default_floor: float | None = None) -> list[
     return out
 
 
-def _color_keypoints(raw: Iterable[dict]) -> list[ColorKeyPoint]:
+class ColorTrack(list):
+    """ColorKeyPoint list with key ticks precomputed for color_at()."""
+
+    times: list[float]
+
+    def __init__(self, items: list[ColorKeyPoint]) -> None:
+        super().__init__(items)
+        self.times = [k.time for k in items]
+
+
+def _color_keypoints(raw: Iterable[dict]) -> ColorTrack:
     out = [
         ColorKeyPoint(
             time=float(p.get("time", 0.0)),
@@ -368,7 +379,7 @@ def _color_keypoints(raw: Iterable[dict]) -> list[ColorKeyPoint]:
         for p in raw
     ]
     out.sort(key=lambda k: k.time)
-    return out
+    return ColorTrack(out)
 
 
 # --------------------------------------------------------------------------
@@ -453,6 +464,7 @@ class Chart:
                 )
             )
         self.challenges.sort(key=lambda c: c.start)
+        self._theme_ticks, self._theme_events = self._build_theme_timeline()
 
         self.chart_delay = float(data.get("chartDelayMs", 0.0) or 0.0) / 1000.0
         self.song_name = data.get("songsName") or data.get("songName") or ""
@@ -591,8 +603,6 @@ class Chart:
         self.max_tick = max_tick
         self.duration = self.timing.tick_to_seconds(max_tick) + self.chart_delay + 1.5
 
-        self._theme_cache: dict[tuple[float, float], ThemeState] = {}
-
     # -- helpers ---------------------------------------------------------
 
     def _canvas(self, index: int) -> CanvasState:
@@ -629,57 +639,58 @@ class Chart:
 
     # -- Riztime ---------------------------------------------------------
 
-    def _find_top_challenge(self, tick: float, exclude: int = -1, entering: int = -1) -> int:
-        best = -1
-        best_start = -math.inf
+    def _build_theme_timeline(self) -> tuple[list[float], list[tuple[int, int, bool]]]:
+        starts: dict[float, list[int]] = {}
+        boundaries: set[float] = set()
         for i, ch in enumerate(self.challenges):
-            if i == exclude:
+            if not (math.isfinite(ch.start) and math.isfinite(ch.end) and ch.start < ch.end):
                 continue
-            if tick < ch.start or tick >= ch.end:
-                continue
-            if entering >= 0 and i != entering:
-                if ch.start == self.challenges[entering].start and i > entering:
-                    continue
-            if ch.start > best_start or (ch.start == best_start and i > best):
-                best_start = ch.start
-                best = i
-        return best
+            starts.setdefault(ch.start, []).append(i)
+            boundaries.update((ch.start, ch.end))
+
+        # Sorted challenge indices have the same priority as the native theme stack.
+        live: list[int] = []
+        active = -1
+        ticks = []
+        events = []
+        for tick in sorted(boundaries):
+            for i in starts.get(tick, ()):
+                heapq.heappush(live, -i)
+            while live and self.challenges[-live[0]].end <= tick:
+                heapq.heappop(live)
+            next_active = -live[0] if live else -1
+            if next_active == active:
+                continue  # An expiry underneath the active theme must not restart the mask.
+            entering = next_active >= 0 and self.challenges[next_active].start == tick
+            if entering:
+                first = heapq.heappop(live)
+                while live and self.challenges[-live[0]].end <= tick:
+                    heapq.heappop(live)
+                underlying = -live[0] if live else -1
+                heapq.heappush(live, first)
+                events.append((next_active, underlying, True))
+            else:
+                events.append((next_active, active, False))
+            ticks.append(tick)
+            active = next_active
+        return ticks, events
 
     def theme_state(self, tick: float, lookahead: float = 0.0) -> ThemeState:
-        active = self._find_top_challenge(tick)
-        state = ThemeState(active, self.theme_index(active), None)
-        if not self.challenges:
+        i = bisect.bisect_right(self._theme_ticks, tick) - 1
+        if i < 0:
+            return ThemeState()
+        active, other, entering = self._theme_events[i]
+        state = ThemeState(active, self.theme_index(active))
+        challenge = active if entering else other
+        event_tick = self._theme_ticks[i]
+        duration = self.challenges[challenge].transition
+        if not duration > 0.0 or tick >= event_tick + duration + lookahead:
             return state
 
-        chosen: Transition | None = None
-        chosen_key = None
-        for i, ch in enumerate(self.challenges):
-            trans = ch.transition
-            if trans <= 0:
-                continue
-            if ch.start <= tick < ch.start + trans + lookahead:
-                progress = max(0.0, min(1.0, (tick + lookahead - ch.start) / trans))
-                cand = Transition("entering", i, ch.start, progress)
-                key = (cand.event_time, 2, i)
-                if chosen_key is None or key > chosen_key:
-                    chosen, chosen_key = cand, key
-            if ch.end <= tick < ch.end + trans + lookahead:
-                progress = max(0.0, min(1.0, (tick + lookahead - ch.end) / trans))
-                cand = Transition("exiting", i, ch.end, progress)
-                key = (cand.event_time, 1, i)
-                if chosen_key is None or key > chosen_key:
-                    chosen, chosen_key = cand, key
-
-        if chosen is None:
-            return state
-
-        challenge_theme = self.theme_index(chosen.challenge)
-        underlying = self._find_top_challenge(
-            chosen.event_time,
-            exclude=chosen.challenge,
-            entering=chosen.challenge if chosen.kind == "entering" else -1,
-        )
-        underlying_theme = self.theme_index(underlying)
+        progress = max(0.0, min(1.0, (tick + lookahead - event_tick) / duration))
+        chosen = Transition("entering" if entering else "exiting", challenge, event_tick, progress)
+        challenge_theme = self.theme_index(challenge)
+        underlying_theme = self.theme_index(other if entering else active)
         eased_forward = ease(2, chosen.progress)
         eased_reverse = ease(2, 1.0 - chosen.progress)
         if chosen.kind == "entering":

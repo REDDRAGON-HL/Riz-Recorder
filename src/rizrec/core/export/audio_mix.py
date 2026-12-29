@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from ..chart.chart import NOTE_DRAG, Chart
+from ..render.watch import AP_OUTRO_TOTAL, ap_sound_start, outro_audio_gain
 from ..toolchain import CREATE_NO_WINDOW, find_tool
 
 SAMPLE_RATE = 48000
@@ -66,6 +67,17 @@ def _add_clip(dst: np.ndarray, clip: np.ndarray, start: int, gain: float) -> Non
     dst[start : start + n] += clip[:n] * gain
 
 
+def fade_end(clip: np.ndarray, end: int) -> np.ndarray:
+    """Bound an effect to the last visual sample without an abrupt cut."""
+    if end >= len(clip):
+        return clip
+    clip = clip[:max(0, end)].copy()
+    n = min(len(clip), round(0.04 * SAMPLE_RATE))
+    if n:
+        clip[-n:] *= np.linspace(1.0, 0.0, n, dtype=np.float32)[:, None]
+    return clip
+
+
 def mix_audio(
     chart: Chart,
     bgm_path: str | None,
@@ -78,6 +90,8 @@ def mix_audio(
     cull: bool = True,
     chart_offset: float = 0.0,
     ffmpeg_dir: str = "",
+    outro_start: float | None = None,
+    hud_mode: str = "auto",
 ) -> np.ndarray:
     total = max(1, int(math.ceil((lead_in + duration) * SAMPLE_RATE)))
     mix = np.zeros((total, CHANNELS), dtype=np.float32)
@@ -89,6 +103,10 @@ def mix_audio(
         n = min(len(bgm) - src0, total - dst0)
         if n > 0:
             mix[dst0 : dst0 + n] += bgm[src0 : src0 + n] * bgm_volume
+            if outro_start is not None:
+                first = max(0, min(n, math.ceil((outro_start - start) * SAMPLE_RATE)))
+                elapsed = start + np.arange(first, n, dtype=np.float64) / SAMPLE_RATE - outro_start
+                mix[dst0 + first : dst0 + n] *= outro_audio_gain(elapsed)[:, None]
 
     hit_path = _asset_path(sfx_dir, "hit.wav")
     drag_path = _asset_path(sfx_dir, "drag.wav")
@@ -101,7 +119,7 @@ def mix_audio(
     for note in chart.notes:
         # The chart offset shifts the visual chart relative to the music, and
         # the hit sounds must follow the visuals (same as the live preview).
-        when = note.start_sec + chart_offset
+        when = note.start_sec + chart.chart_delay + chart_offset
         if when < start - 1e-6:
             continue
         if when > start + duration + 1e-6:
@@ -117,6 +135,16 @@ def mix_audio(
             buckets[key] = count + 1
         t = lead_in + when - start
         _add_clip(mix, clip, int(round(t * SAMPLE_RATE)), hit_volume)
+
+    cue = ap_sound_start(outro_start, hud_mode)
+    if cue is not None and cue < start + duration and start < outro_start + AP_OUTRO_TOTAL:
+        ap_path = _asset_path(sfx_dir, "ap.wav")
+        if os.path.isfile(ap_path):
+            offset = int(round((lead_in + cue - start) * SAMPLE_RATE))
+            end = min(start + duration, outro_start + AP_OUTRO_TOTAL)
+            ap = decode_float(ap_path, ffmpeg_dir=ffmpeg_dir)
+            ap = fade_end(ap, min(total - offset, int(round((end - cue) * SAMPLE_RATE))))
+            _add_clip(mix, ap, offset, 1.0)
 
     peak = float(np.max(np.abs(mix))) if mix.size else 0.0
     if peak > 0.98:

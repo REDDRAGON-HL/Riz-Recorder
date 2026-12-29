@@ -10,7 +10,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
 from rizrec.core.chart import load_chart  # noqa: E402
-from rizrec.core.export import export_video  # noqa: E402
+from rizrec.core.export import export_video, validate_export_size  # noqa: E402
 
 
 def main() -> None:
@@ -33,7 +33,7 @@ def main() -> None:
     ap.add_argument("--bgm-volume", type=float, default=1.0)
     ap.add_argument("--hit-volume", type=float, default=0.55)
     ap.add_argument("--crf", type=int, default=16)
-    ap.add_argument("--color-mode", choices=["compat", "full", "master"], default="full")
+    ap.add_argument("--color-mode", choices=["compat", "full", "master", "fast"], default="full")
     ap.add_argument("--preset", default="veryfast")
     ap.add_argument("--encoder", default="libx264")
     ap.add_argument("--ffmpeg-dir", default="", help="directory containing ffmpeg/ffplay/ffprobe")
@@ -45,6 +45,10 @@ def main() -> None:
     ap.add_argument("--illustrator", default="")
     ap.add_argument("--designer", default="")
     args = ap.parse_args()
+    try:
+        validate_export_size(args.width, args.height, args.color_mode)
+    except ValueError as exc:
+        ap.error(str(exc))
 
     chart = load_chart(args.chart)
     print(

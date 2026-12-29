@@ -1,4 +1,4 @@
-"""Chart discovery, metadata and audio matching for the app."""
+"""Chart discovery, metadata and local asset matching for the app."""
 
 from __future__ import annotations
 
@@ -8,9 +8,21 @@ import re
 import tempfile
 import zipfile
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 AUDIO_EXTS = (".wav", ".flac", ".mp3", ".ogg", ".m4a")
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 CHART_PREFIX = "chart_"
+COVER_SUFFIXES = ("cover", "art", "illustration", "jacket", "曲绘", "插画")
+_CHART_EXTS = ("", ".json")
+_DIFFICULTY_SUFFIX = re.compile(r"_(EZ|HD|IN|AT|SP|MR|CN)$", re.I)
+_COVER_SUFFIX = re.compile(r"(?:[\s_.-]+(?:" + "|".join(COVER_SUFFIXES) + r")|曲绘|插画)$", re.I)
+
+
+class SiblingAssets(NamedTuple):
+    chart_path: str = ""
+    audio_path: str = ""
+    cover_path: str = ""
 
 
 @dataclass
@@ -34,7 +46,15 @@ class ChartEntry:
 
 
 def _norm(text: str) -> str:
-    return re.sub(r"[^0-9a-z\u3040-\u30ff\u3400-\u9fff]+", "", text.casefold())
+    return "".join(char for char in text.casefold() if char.isalnum())
+
+
+def _stem(path: str) -> str:
+    return os.path.splitext(os.path.basename(path))[0]
+
+
+def _chart_stem(path: str) -> str:
+    return _DIFFICULTY_SUFFIX.sub("", _stem(path))
 
 
 def difficulty_of(path: str) -> str:
@@ -46,15 +66,12 @@ def difficulty_of(path: str) -> str:
 
 
 def is_chart_file(path: str) -> bool:
-    name = os.path.basename(path).lower()
-    if os.path.splitext(name)[1].lower() not in ("", ".json"):
+    if os.path.splitext(path)[1].lower() not in _CHART_EXTS:
         return False
     try:
-        if os.path.getsize(path) < 2048:
-            return False
         with open(path, "r", encoding="utf-8-sig") as fh:
             data = json.load(fh)
-    except Exception:
+    except (OSError, ValueError, RecursionError):
         return False
     if not isinstance(data, dict) or "m_GameObject" in data:
         return False
@@ -76,14 +93,15 @@ def find_charts(root: str) -> list[str]:
 
 def _metadata_for(chart_path: str) -> tuple[str, str]:
     """Read sibling *song.artist.index.json* (Unity MonoBehaviour) if present."""
+    chart_path = os.path.abspath(chart_path)
     folder = os.path.dirname(chart_path)
     for name in os.listdir(folder):
         if not name.lower().endswith(".json"):
             continue
         path = os.path.join(folder, name)
-        if path == chart_path or os.path.getsize(path) > 8192:
-            continue
         try:
+            if path == chart_path or os.path.getsize(path) > 8192:
+                continue
             with open(path, "r", encoding="utf-8-sig") as fh:
                 data = json.load(fh)
         except Exception:
@@ -96,83 +114,99 @@ def _metadata_for(chart_path: str) -> tuple[str, str]:
     return "", os.path.basename(folder)
 
 
-def _audio_candidates(chart_path: str, audio_dir: str) -> list[str]:
-    folders = [os.path.dirname(chart_path)]
-    if audio_dir and os.path.isdir(audio_dir):
-        folders.append(audio_dir)
-    out = []
-    for folder in folders:
-        try:
-            for name in os.listdir(folder):
-                if name.lower().endswith(AUDIO_EXTS):
-                    out.append(os.path.join(folder, name))
-        except Exception:
-            pass
-    return out
+def _song_keys(path: str) -> set[str]:
+    ext = os.path.splitext(path)[1].lower()
+    stem = _stem(path)
+    if ext in _CHART_EXTS:
+        chart_stem = _chart_stem(path)
+        # The extracted collection uses <song>/Chart_IN (and other difficulties).
+        if chart_stem.casefold() == CHART_PREFIX.rstrip("_") and chart_stem != stem:
+            chart_stem = os.path.basename(os.path.dirname(os.path.abspath(path)))
+        return {_norm(chart_stem)} - {""}
+
+    keys = {_norm(stem)}
+    pack_stem = stem if ext in AUDIO_EXTS else ""
+    if ext in IMAGE_EXTS:
+        keys.add(_norm(_COVER_SUFFIX.sub("", stem)))
+        if stem.casefold().startswith("illustration."):
+            pack_stem = stem.split(".", 1)[1]
+    # Unity exports <song>.<artist>.<index> and Illustration.<song>.<artist>.<index>.
+    parts = pack_stem.rsplit(".", 2)
+    if len(parts) == 3 and parts[1] and parts[2].isdecimal():
+        keys.add(_norm(parts[0]))
+    return keys - {""}
+
+
+def _files_in(folder: str) -> list[str] | None:
+    try:
+        with os.scandir(folder) as entries:
+            return [entry.path for entry in entries if entry.is_file(follow_symlinks=False)]
+    except OSError:
+        return None
+
+
+def _matching_files(files: list[str], keys: set[str], extensions: tuple[str, ...]) -> list[str]:
+    return [
+        path for path in files
+        if os.path.splitext(path)[1].lower() in extensions
+        and keys.intersection(_song_keys(path))
+        and (extensions != _CHART_EXTS or is_chart_file(path))
+    ]
+
+
+def _unique(paths: list[str]) -> str:
+    return paths[0] if len(paths) == 1 else ""
+
+
+def match_sibling_assets(path: str | os.PathLike[str]) -> SiblingAssets:
+    """Return absolute (chart_path, audio_path, cover_path) from one folder.
+
+    Keep the selected asset; fill the other fields only for unique normalized
+    song-name matches. Missing and ambiguous fields are empty strings.
+    Unsupported or invalid selections return three empty strings.
+    """
+    path = os.path.abspath(path)
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in _CHART_EXTS + AUDIO_EXTS + IMAGE_EXTS or not os.path.isfile(path):
+        return SiblingAssets()
+    if ext in _CHART_EXTS and not is_chart_file(path):
+        return SiblingAssets()
+
+    keys = _song_keys(path)
+    siblings = _files_in(os.path.dirname(path)) or []
+    return SiblingAssets(*(
+        path if ext in extensions else _unique(_matching_files(siblings, keys, extensions))
+        for extensions in (_CHART_EXTS, AUDIO_EXTS, IMAGE_EXTS)
+    ))
 
 
 def match_audio(chart_path: str, audio_dir: str) -> str:
-    artist, folder_song = _metadata_for(chart_path)
-    stem = os.path.splitext(os.path.basename(chart_path))[0]
-    stem = re.sub(r"_(EZ|HD|IN|AT|SP|MR|CN)$", "", stem, flags=re.I)
-    keys = [k for k in {_norm(folder_song), _norm(stem)} if k]
-    best = ("", 0)
-    for cand in _audio_candidates(chart_path, audio_dir):
-        cname = _norm(os.path.splitext(os.path.basename(cand))[0])
-        for key in keys:
-            if cname.startswith(key) or key.startswith(cname):
-                score = len(key)
-                if score > best[1]:
-                    best = (cand, score)
-    return best[0]
-
-
-IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
-COVER_SUFFIXES = ("cover", "art", "illustration", "jacket", "曲绘", "插画")
+    """Find unique audio locally, then in the configured local audio directory."""
+    chart_path = os.path.abspath(chart_path)
+    folder = os.path.dirname(chart_path)
+    keys = _song_keys(chart_path)
+    siblings = _files_in(folder)
+    if siblings is None:
+        return ""
+    matches = _matching_files(siblings, keys, AUDIO_EXTS)
+    if matches:
+        return _unique(matches)
+    if audio_dir and os.path.normcase(os.path.abspath(audio_dir)) != os.path.normcase(folder):
+        return _unique(_matching_files(_files_in(audio_dir) or [], keys, AUDIO_EXTS))
+    return ""
 
 
 def match_cover(chart_path: str) -> str:
-    """Find a cover art file next to the chart (``<song>_cover.png`` etc.)."""
-    folder = os.path.dirname(os.path.abspath(chart_path))
-    try:
-        names = os.listdir(folder)
-    except OSError:
-        return ""
-    stem = re.sub(
-        r"_(EZ|HD|IN|AT|SP|MR|CN)$",
-        "",
-        os.path.splitext(os.path.basename(chart_path))[0],
-        flags=re.I,
-    )
-    keys = {_norm(stem)}
-    if "_" in stem:
-        keys.add(_norm(stem.split("_")[0]))
-    keys = {k for k in keys if len(k) >= 3}
-    best = ("", 0)
-    for name in names:
-        if os.path.splitext(name)[1].lower() not in IMAGE_EXTS:
-            continue
-        norm = _norm(os.path.splitext(name)[0])
-        for suffix in COVER_SUFFIXES:
-            tail = _norm(suffix)
-            if not tail or not norm.endswith(tail):
-                continue
-            base = norm[: -len(tail)]
-            if not base:
-                continue
-            for key in keys:
-                if base == key or (len(base) >= 3 and key.startswith(base)):
-                    score = len(base)
-                    if score > best[1]:
-                        best = (os.path.join(folder, name), score)
-    return best[0]
+    """Find a unique same-song cover art file next to the chart."""
+    siblings = _files_in(os.path.dirname(os.path.abspath(chart_path))) or []
+    return _unique(_matching_files(siblings, _song_keys(chart_path), IMAGE_EXTS))
 
 
 def make_entry(chart_path: str, audio_dir: str, temp_dir: str | None = None) -> ChartEntry:
     artist, folder_song = _metadata_for(chart_path)
     song = folder_song
     if song.lower() in ("assets", "test", ""):
-        song = re.sub(r"_(EZ|HD|IN|AT|SP|MR|CN)$", "", os.path.splitext(os.path.basename(chart_path))[0], flags=re.I)
+        song = _chart_stem(chart_path)
     return ChartEntry(
         chart_path=chart_path,
         audio_path=match_audio(chart_path, audio_dir),

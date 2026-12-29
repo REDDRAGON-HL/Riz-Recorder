@@ -126,6 +126,11 @@ class TextAtlas:
     def _font(self, px: int) -> ImageFont.FreeTypeFont:
         return ImageFont.truetype(self.font_path, px)
 
+    def measure(self, text: str, px: int) -> float:
+        font = self._run_font(self.font_path, px)
+        return sum(float((run_font or font).getlength(run))
+                   for run, run_font in self._font_runs(text, px))
+
     def add(self, text: str, px: int) -> GlyphLine:
         key = (text, px)
         cached = self.lines.get(key)
@@ -171,10 +176,11 @@ class TextAtlas:
         self._dirty = True
         return line
 
-    def _add_mixed(self, key, text: str, px: int, font, ascent: int, descent: int,
-                   line_h: int) -> GlyphLine:
-        """Draw a string whose characters are split between the hybrid font and
-        the bundled fallback (LiberationSans) on a shared baseline."""
+    def _font_runs(self, text: str, px: int):
+        if self._primary_cov is None:
+            self._primary_cov = _coverage(self.font_path)
+        if all(ord(ch) in self._primary_cov for ch in text):
+            return [(text, None)]
         if self._fallback_cov is None:
             self._fallback_cov = (
                 _coverage(self._fallback_path)
@@ -202,7 +208,11 @@ class TextAtlas:
             chunk.append(ch)
         if chunk:
             runs.append(("".join(chunk), chunk_font))
+        return runs
 
+    def _add_mixed(self, key, text: str, px: int, font, ascent: int, descent: int,
+                   line_h: int) -> GlyphLine:
+        runs = self._font_runs(text, px)
         entries = []
         pen = 0.0
         x_min = y_min = None
@@ -270,7 +280,7 @@ class AssetStore:
     def __init__(self, ctx: moderngl.Context, root: str):
         self.ctx = ctx
         self.root = root
-        self._tex: dict[str, Texture] = {}
+        self._tex: dict[tuple[str, bool], Texture] = {}
         self.white = self._make_white()
         self.soft = self._make_soft()
         self.text = TextAtlas(ctx, os.path.join(root, "fonts", FONT_NAME))
@@ -290,8 +300,9 @@ class AssetStore:
         rgba[..., 3] = (alpha * 255).astype(np.uint8)
         return Texture(self.ctx, Image.fromarray(rgba, "RGBA"), "soft", mipmaps=True)
 
-    def get(self, name: str) -> Texture:
-        tex = self._tex.get(name)
+    def get(self, name: str, *, mipmaps: bool = True) -> Texture:
+        key = (name, mipmaps)
+        tex = self._tex.get(key)
         if tex is not None:
             return tex
         path = os.path.join(self.root, "textures", name + ".png")
@@ -299,8 +310,8 @@ class AssetStore:
             tex = self.white
         else:
             with Image.open(path) as img:
-                tex = Texture(self.ctx, img, name, mipmaps=True)
-        self._tex[name] = tex
+                tex = Texture(self.ctx, img, name, mipmaps=mipmaps)
+        self._tex[key] = tex
         return tex
 
     def atlas_texture(self) -> Texture:

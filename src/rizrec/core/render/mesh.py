@@ -7,9 +7,10 @@ units, which keeps the layer order intact without per-texture draw calls.
 
 from __future__ import annotations
 
-from array import array
+from struct import Struct
 
 import moderngl
+import numpy as np
 
 from .assets import (
     TEX_CIRCLE,
@@ -90,15 +91,24 @@ void main() {
     else if (tid == 8) t = texture(u_tex8, v_uv);
     else t = texture(u_tex9, v_uv);
 
-    if (v_mode > 0.5) t.rgb = vec3(1.0);
+    bool note_theme = v_mode > 3.5;
+    if (v_mode > 0.5 && (!note_theme || tid != 9)) t.rgb = vec3(1.0);
 
     float m = 0.0;
     if (u_circle.w > 0.5) {
-        float d = distance(v_pos, u_circle.xy);
-        m = 1.0 - smoothstep(u_circle.z - 0.8, u_circle.z + 0.8, d);
+        if (note_theme && u_circle.z > 0.0) {
+            // SpriteMask: select one theme plane, never blend the two at a sample.
+            vec2 uv = (v_pos - u_circle.xy) / (2.0 * u_circle.z) + 0.5;
+            if (all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)))) {
+                m = step(0.2, textureLod(u_tex2, uv, 0.0).a);
+            }
+        } else if (!note_theme) {
+            float d = distance(v_pos, u_circle.xy);
+            m = 1.0 - smoothstep(u_circle.z - 0.8, u_circle.z + 0.8, d);
+        }
     }
     vec4 c = mix(v_col, v_col2, m);
-    if (v_mode > 2.5) {
+    if (!note_theme && v_mode > 2.5) {
         // Analytic judge ring: the 532px sprite is soft and magnifies badly
         // when the chart camera zooms in, so the ring is drawn from its
         // normalised radii with 1px analytic AA instead (crisp at any zoom).
@@ -111,7 +121,7 @@ void main() {
         frag = c;
         return;
     }
-    if (v_mode > 1.5) {
+    if (!note_theme && v_mode > 1.5) {
         // Analytic AA for line quads: v goes 0..1 across the stroke.
         float fw = max(fwidth(v_uv.y), 1e-5);
         float d = min(v_uv.y, 1.0 - v_uv.y) / fw;
@@ -123,6 +133,8 @@ void main() {
 
 FMT = "2f 2f 4f 4f 1f 1f"
 ATTRS = ("in_pos", "in_uv", "in_col", "in_col2", "in_mode", "in_tid")
+_VERTEX = Struct("14f")
+_PACK_QUAD = Struct("56f").pack
 
 
 class MeshBuilder:
@@ -133,10 +145,18 @@ class MeshBuilder:
         for i in range(10):
             if f"u_tex{i}" in self.prog:
                 self.prog[f"u_tex{i}"].value = i
-        self.verts = array("f")
+        self.verts = bytearray()
         self._cap = 1 << 20
         self.buf = ctx.buffer(reserve=self._cap)
-        self.vao = ctx.vertex_array(self.prog, [(self.buf, FMT, *ATTRS)])
+        self.indices = ctx.buffer(reserve=24)
+        self._quad_cap = 0
+        self.vao = ctx.vertex_array(self.prog, [(self.buf, FMT, *ATTRS)], self.indices)
+
+    def release(self) -> None:
+        self.vao.release()
+        self.indices.release()
+        self.buf.release()
+        self.prog.release()
 
     # -- primitives ------------------------------------------------------
 
@@ -151,7 +171,7 @@ class MeshBuilder:
         mode: float,
         tid: float,
     ) -> None:
-        self.verts.extend((x, y, u, v, c[0], c[1], c[2], c[3], c2[0], c2[1], c2[2], c2[3], mode, tid))
+        self.verts.extend(_VERTEX.pack(x, y, u, v, c[0], c[1], c[2], c[3], c2[0], c2[1], c2[2], c2[3], mode, tid))
 
     def quad4(
         self,
@@ -170,14 +190,10 @@ class MeshBuilder:
         t = float(tid)
         r, g, b, a = c
         r2, g2, b2, a2 = c2
-        # One extend per quad instead of six: the per-vertex Python call was a
-        # measurable share of the export's CPU time on dense charts.
         self.verts.extend(
-            (
+            _PACK_QUAD(
                 x0, y0, u0, v0, r, g, b, a, r2, g2, b2, a2, m, t,
                 x1, y1, u1, v1, r, g, b, a, r2, g2, b2, a2, m, t,
-                x2, y2, u2, v2, r, g, b, a, r2, g2, b2, a2, m, t,
-                x0, y0, u0, v0, r, g, b, a, r2, g2, b2, a2, m, t,
                 x2, y2, u2, v2, r, g, b, a, r2, g2, b2, a2, m, t,
                 x3, y3, u3, v3, r, g, b, a, r2, g2, b2, a2, m, t,
             )
@@ -200,11 +216,9 @@ class MeshBuilder:
         c0, c1, c2c, c3 = colors[0], colors[1], colors[2], colors[3]
         d0, d1, d2, d3 = c2s[0], c2s[1], c2s[2], c2s[3]
         self.verts.extend(
-            (
+            _PACK_QUAD(
                 x0, y0, u0, v0, c0[0], c0[1], c0[2], c0[3], d0[0], d0[1], d0[2], d0[3], m, t,
                 x1, y1, u1, v1, c1[0], c1[1], c1[2], c1[3], d1[0], d1[1], d1[2], d1[3], m, t,
-                x2, y2, u2, v2, c2c[0], c2c[1], c2c[2], c2c[3], d2[0], d2[1], d2[2], d2[3], m, t,
-                x0, y0, u0, v0, c0[0], c0[1], c0[2], c0[3], d0[0], d0[1], d0[2], d0[3], m, t,
                 x2, y2, u2, v2, c2c[0], c2c[1], c2c[2], c2c[3], d2[0], d2[1], d2[2], d2[3], m, t,
                 x3, y3, u3, v3, c3[0], c3[1], c3[2], c3[3], d3[0], d3[1], d3[2], d3[3], m, t,
             )
@@ -251,8 +265,6 @@ class MeshBuilder:
         t = float(tid)
         self._vertex(x0, y0, 0.0, 0.0, top_color, c2t, m, t)
         self._vertex(x1, y0, 1.0, 0.0, top_color, c2t, m, t)
-        self._vertex(x1, y1, 1.0, 1.0, bottom_color, c2b, m, t)
-        self._vertex(x0, y0, 0.0, 0.0, top_color, c2t, m, t)
         self._vertex(x1, y1, 1.0, 1.0, bottom_color, c2b, m, t)
         self._vertex(x0, y1, 0.0, 1.0, bottom_color, c2b, m, t)
 
@@ -323,15 +335,13 @@ class MeshBuilder:
 
     def line_strip(
         self,
-        xs: list[float],
-        ys: list[float],
-        colors: list[tuple[float, float, float, float]],
+        points: list[tuple[float, float, tuple[float, float, float, float]]],
         width: float,
         cap_start: bool = True,
         cap_end: bool = True,
     ) -> None:
         """Unity LineRenderer strip（numCornerVertices=0，逐位置截面 + miter 限幅）。"""
-        n = len(xs)
+        n = len(points)
         if n < 2:
             return
         r = width * 0.5
@@ -344,34 +354,28 @@ class MeshBuilder:
                 v = 1e5 if nx < 0.0 else -1e5
             return max(-1e5, min(1e5, v))
 
-        cross: list[tuple[float, float, float, float, tuple]] = []
-        px, py, pc = xs[0], ys[0], colors[0]
-        has_edge = False
-        prev_n = (0.0, 0.0)
-        # Keep the native bookkeeping order: ``limit`` lags one more edge than
-        # ``edge`` because the cross-section is written before the lengths are
-        # advanced.
-        limit_len = 0.0
-        edge_len = 0.0
+        px, py, pc = points[0]
+        prev = None
+        qx = qy = prev_slope = 0.0
+        # The miter limit uses the length before the previous edge.
+        limit_len = edge_len = 0.0
+        ribbon_quad = self._ribbon_quad
 
         for i in range(1, n):
-            x, y, c = xs[i], ys[i], colors[i]
-            dx = x - px
-            dy = y - py
+            x, y, c = points[i]
+            dx, dy = x - px, y - py
             length = (dx * dx + dy * dy) ** 0.5
             if length <= 1e-9 or length != length:
                 continue
             nx, ny = -dy / length, dx / length
+            m1 = slope(nx, ny) if prev is not None or n > 2 else 0.0
             jx, jy = nx, ny
-            if has_edge:
-                qx, qy = prev_n
+            if prev is not None:
                 jx, jy = qx, qy
-                m0 = slope(qx, qy)
-                m1 = slope(nx, ny)
-                diff = m0 - m1
+                diff = prev_slope - m1
                 if abs(diff) >= 1e-5:
-                    ix = (ny - nx * m1 - qy + qx * m0) / diff
-                    iy = m0 * (ix - qx) + qy
+                    ix = (ny - nx * m1 - qy + qx * prev_slope) / diff
+                    iy = prev_slope * (ix - qx) + qy
                     dot = qx * nx + qy * ny
                     w = max(0.0, min(1.0, 100.0 * (1.0 - abs(dot))))
                     jx += (ix - jx) * w
@@ -382,48 +386,46 @@ class MeshBuilder:
                         k = cap / (mag2 ** 0.5)
                         jx *= k
                         jy *= k
-            # The cross-section belongs to the previous position.
-            cross.append((px, py, jx * r, jy * r, pc))
-            limit_len = edge_len if has_edge else length
+                limit_len = edge_len
+            else:
+                limit_len = length
+            cross = (px, py, jx * r, jy * r, pc)
+            if prev is not None:
+                ribbon_quad(prev, cross)
+            prev = cross
             edge_len = length
-            has_edge = True
-            px, py, pc, prev_n = x, y, c, (nx, ny)
+            px, py, pc = x, y, c
+            qx, qy, prev_slope = nx, ny, m1
 
-        if not has_edge:
+        if prev is None:
             return
-        # Final position uses the last chord's normal (no join), like the
-        # renderer's closing cross-section.
-        cross.append((px, py, prev_n[0] * r, prev_n[1] * r, pc))
-
-        for i in range(1, len(cross)):
-            x0, y0, na0, nb0, c0 = cross[i - 1]
-            x1, y1, na1, nb1, c1 = cross[i]
-            self.quad4_colors(
-                0,
-                (
-                    (x0 + na0, y0 + nb0),
-                    (x1 + na1, y1 + nb1),
-                    (x1 - na1, y1 - nb1),
-                    (x0 - na0, y0 - nb0),
-                ),
-                ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)),
-                (c0, c1, c1, c0),
-                mode=2,
-            )
+        ribbon_quad(prev, (px, py, qx * r, qy * r, pc))
 
         # Unity 的圆头帽是朝外半圆（numCapVertices=3），不是整圆。
-        if cap_start and len(xs) > 1:
-            dx = xs[0] - xs[1]
-            dy = ys[0] - ys[1]
+        if cap_start:
+            x, y, c = points[0]
+            dx, dy = x - points[1][0], y - points[1][1]
             length = (dx * dx + dy * dy) ** 0.5
             if length > 1e-9:
-                self._half_cap(xs[0], ys[0], dx / length, dy / length, r, colors[0])
-        if cap_end and len(xs) > 1:
-            dx = xs[-1] - xs[-2]
-            dy = ys[-1] - ys[-2]
+                self._half_cap(x, y, dx / length, dy / length, r, c)
+        if cap_end:
+            x, y, c = points[-1]
+            dx, dy = x - points[-2][0], y - points[-2][1]
             length = (dx * dx + dy * dy) ** 0.5
             if length > 1e-9:
-                self._half_cap(xs[-1], ys[-1], dx / length, dy / length, r, colors[-1])
+                self._half_cap(x, y, dx / length, dy / length, r, c)
+
+    def _ribbon_quad(self, left, right) -> None:
+        x0, y0, nx0, ny0, c0 = left
+        x1, y1, nx1, ny1, c1 = right
+        ax, ay = x0 + nx0, y0 + ny0
+        cx, cy = x1 - nx1, y1 - ny1
+        self.verts.extend(_PACK_QUAD(
+            ax, ay, 0.0, 0.0, *c0, *c0, 2.0, 0.0,
+            x1 + nx1, y1 + ny1, 1.0, 0.0, *c1, *c1, 2.0, 0.0,
+            cx, cy, 1.0, 1.0, *c1, *c1, 2.0, 0.0,
+            x0 - nx0, y0 - ny0, 0.0, 1.0, *c0, *c0, 2.0, 0.0,
+        ))
 
     def _half_cap(
         self,
@@ -475,17 +477,26 @@ class MeshBuilder:
         import os
 
         debug = bool(os.environ.get("RIZREC_DEBUG"))
-        data = self.verts.tobytes()
+        data = self.verts
         size = len(data)
         if size > self._cap:
             self._cap = max(size * 2, self._cap * 2)
             self.buf.release()
             self.vao.release()
             self.buf = self.ctx.buffer(reserve=self._cap)
-            self.vao = self.ctx.vertex_array(self.prog, [(self.buf, FMT, *ATTRS)])
+            self.vao = self.ctx.vertex_array(self.prog, [(self.buf, FMT, *ATTRS)], self.indices)
         else:
             self.buf.orphan(self._cap)
         self.buf.write(data)
+        quads = size // (_VERTEX.size * 4)
+        if quads > self._quad_cap:
+            # Reuse the same triangle order without uploading duplicate corners.
+            quad_cap = max(quads, self._quad_cap * 2, 1024)
+            offsets = np.arange(quad_cap, dtype="u4")[:, None] * 4
+            indices = offsets + np.array((0, 1, 2, 0, 2, 3), dtype="u4")
+            self.indices.orphan(indices.nbytes)
+            self.indices.write(indices)
+            self._quad_cap = quad_cap
         if debug:
             print("flush: after upload err", self.ctx.error, "bytes", size, flush=True)
 
@@ -512,22 +523,15 @@ class MeshBuilder:
 
         self.prog["u_res"].value = (float(width), float(height))
         self.prog["u_circle"].value = tuple(float(v) for v in circle)
-        vertex_count = len(self.verts) // 14
         if debug:
-            import numpy as np
-
-            arr = np.frombuffer(data, dtype="<f4")
+            arr = np.frombuffer(data, dtype="f4")
             bad = np.flatnonzero(~np.isfinite(arr))
             if bad.size:
                 print("flush: non-finite floats at", bad[:12], flush=True)
-            print("flush: before draw err", self.ctx.error, "verts", vertex_count, flush=True)
+            print("flush: before draw err", self.ctx.error, "quads", quads, flush=True)
         if os.environ.get("RIZREC_DEBUG_BIG"):
-            import numpy as np
-
-            arr = np.frombuffer(data, dtype="<f4").reshape(-1, 14)
-            quads = arr.reshape(-1, 6, 14)
             items = []
-            for qi, q in enumerate(quads):
+            for qi, q in enumerate(np.frombuffer(data, dtype="f4").reshape(-1, 4, 14)):
                 xs = q[:, 0]
                 ys = q[:, 1]
                 w = float(xs.max() - xs.min())
@@ -537,7 +541,7 @@ class MeshBuilder:
             items.sort(reverse=True)
             for item in items[:8]:
                 print("bigquad", item, flush=True)
-        self.vao.render(vertices=vertex_count)
+        self.vao.render(vertices=quads * 6)
         if debug:
             print("flush: after draw err", self.ctx.error, flush=True)
-        self.verts = array("f")
+        self.verts = bytearray()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import bisect
 import math
 import struct
+import time
 from dataclasses import dataclass
 
 import moderngl
@@ -20,6 +21,7 @@ from ..chart.chart import (
     find_value,
 )
 from ..chart.easing import ease
+from . import ap
 from . import hitfx
 from . import hud
 from . import watch
@@ -42,6 +44,9 @@ LINE_W_BASE = 0.045 * 360.0 / (3.3125 * 2.0)  # ~2.4453 px on a 360px canvas
 # (not the 0.045 LineRenderer ribbon).  Measured against the device capture:
 # the jumper is about one third of the judged-line width.
 INSTANT_LINE_RATIO = 1.0 / 3.0
+# Exact values at the ribbon's fixed sampling points, not interpolated easing.
+_LINE_STEPS = tuple(step / 100.0 for step in range(101))
+_LINE_EASE = tuple(tuple(ease(kind, t) for t in _LINE_STEPS) for kind in range(19))
 JUDGE_RING_RATIO = 16.0 / 360.0
 HITFX_DURATION = hitfx.HITFX_DURATION
 DEFAULT_EFFECT = Color(200, 200, 200, 255)
@@ -66,15 +71,12 @@ class RenderSettings:
     outro: bool = False
     intro_preroll: float = watch.INTRO_PREROLL
     outro_start: float | None = None  # chart time where the outro card begins
+    pe_notes: bool = True
+    pe_rings: bool = True
 
 
 def _rgba(c: Color, alpha: float = 1.0):
     return (c.r / 255.0, c.g / 255.0, c.b / 255.0, c.a / 255.0 * alpha)
-
-
-def _tint(c: Color, alpha: float):
-    """Ring sprite tint: rgb from the colour, alpha supplied separately."""
-    return (c.r / 255.0, c.g / 255.0, c.b / 255.0, alpha)
 
 
 def _f32(v: float) -> float:
@@ -105,6 +107,44 @@ def _ring_color_at(events, tick: float):
                 return key.start
             return key.end
     return color_at(events, tick)
+
+
+def _pe_ring_rgba(events, tick: float) -> tuple[float, float, float, float]:
+    lo, hi = 0, len(events)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if _f32(events[mid].time) < tick:
+            lo = mid + 1
+        else:
+            hi = mid
+    key = events[max(0, lo - 1)]
+    a = _rgba(key.start)
+    if lo == 0 or lo == len(events):
+        return a
+    start_tick = _f32(key.time)
+    span = _f32(_f32(events[lo].time) - start_tick)
+    if span <= 1e-6:
+        return a
+    p = _f32(_f32(tick - start_tick) / span)
+    b = _rgba(key.end)
+    return tuple(x + (y - x) * p for x, y in zip(a, b))
+
+
+def _pe_ring_progress(ease_kind: int, numerator: float, denominator: float) -> float:
+    if denominator == 0.0:
+        if numerator == 0.0:
+            return 0.0
+        p = 1.0 if math.copysign(1.0, numerator) == math.copysign(1.0, denominator) else 0.0
+    else:
+        p = max(0.0, min(1.0, _f32(numerator / denominator)))
+    table = _LINE_EASE[ease_kind] if 0 <= ease_kind < len(_LINE_EASE) else _LINE_STEPS
+    x = _f32(p * 100.0)
+    i = int(x)
+    a = _f32(table[i])
+    if i == 100:
+        return a
+    b = _f32(table[i + 1])
+    return max(0.0, min(1.0, _f32(a + _f32(_f32(b - a) * (x - i)))))
 
 
 def _curve_stride(p, q, window_speed: float) -> int:
@@ -144,8 +184,15 @@ class Renderer:
         self.height = int(height)
         self.settings = settings or RenderSettings()
         self.mesh = MeshBuilder(ctx, assets)
+        self._bucket_secs = 1.0
+        self._ring_buckets: dict[int, list[int]] = {}
+        self._pe_ring_buckets: dict[int, list[int]] = {}
+        self._pe_ring_ticks: dict[int, tuple[float, ...]] = {}
+        self._ring_by_canvas: dict[int, list[int]] = {}
+        self._build_ring_index()
         self._text_lines: dict[str, object] = {}
         self.watch_card = watch.WatchCard(assets, self.width, self.height)
+        self.all_perfect = ap.AllPerfect(assets)
         self.card = watch.CardBatch(ctx)
         self.hud = hud.Hud(assets, self.width, self.height)
         self._build_text()
@@ -156,6 +203,15 @@ class Renderer:
 
     # ------------------------------------------------------------------
     # layout helpers
+
+    def release(self) -> None:
+        self.mesh.release()
+        self.card.release()
+        self.all_perfect.release()
+
+    def prepare_outro(self) -> None:
+        if self.settings.outro and self.settings.hud_mode == "full":
+            self.all_perfect.prewarm()
 
     @property
     def real_speed(self) -> float:
@@ -176,6 +232,28 @@ class Renderer:
     def judge_offset(self) -> float:
         _, _, _, judge, _ = self.metrics()
         return judge - self.height / 2.0
+
+    def _build_ring_index(self) -> None:
+        """环按秒 + 画布建桶，帧内只遍历可能出环的线。"""
+        chart = self.chart
+        timing = chart.timing
+        step = self._bucket_secs
+        for i, line in enumerate(chart.lines):
+            pts = line.points
+            if not pts or not line.ring_color:
+                continue
+            a = timing.tick_to_seconds(pts[0].time)
+            b = timing.tick_to_seconds(pts[-1].time)
+            for bucket in range(int(a // step), int(b // step) + 1):
+                self._ring_buckets.setdefault(bucket, []).append(i)
+            ticks = tuple(_f32(t) for t in line.times)
+            self._pe_ring_ticks[i] = ticks
+            a = timing.tick_to_seconds(ticks[0] - max(1e-7, abs(ticks[0]) * 2.0**-23))
+            b = timing.tick_to_seconds(ticks[-1] + max(1e-7, abs(ticks[-1]) * 2.0**-23))
+            for bucket in range(int(a // step), int(b // step) + 1):
+                self._pe_ring_buckets.setdefault(bucket, []).append(i)
+            for canvas_index in {p.canvas for p in pts}:
+                self._ring_by_canvas.setdefault(canvas_index, []).append(i)
 
     def resize(self, width: int, height: int) -> None:
         if (width, height) == (self.width, self.height):
@@ -214,38 +292,40 @@ class Renderer:
         return (color.r, color.g, color.b)
 
     def _hud_alpha(self, raw_time: float) -> float:
-        """Track/artist/copyright alpha after the intro card.
-
-        The watermark lives in the prefab's ``AutoPlay`` panel, whose
-        CanvasGroup has a 1.0 s InOutSine GroupFade.  The device capture shows
-        it starting ~0.15 s before the white sheet is gone (the card hides the
-        first part) and reaching full alpha ~0.85 s later.
-        """
+        """PE HUD CanvasGroup: 1 s InOutQuad, independent of the white card."""
         st = self.settings
         if not st.intro:
             return 1.0
-        card_end = -st.intro_preroll + watch.INTRO_TOTAL
-        u = (raw_time - (card_end - 0.15)) / 1.0
-        if u <= 0.0:
-            return 0.0
-        if u >= 1.0:
-            return 1.0
-        return 0.5 - 0.5 * math.cos(math.pi * u)
+        return watch.intro_hud_alpha(raw_time + st.intro_preroll - watch.INTRO_HUD_START)
+
+    def _auto_layout(self) -> tuple[float, float]:
+        # The Auto panel is anchored to the lower half of the reference Canvas.
+        w, h = self.width, self.height
+        s = min(w / 1080.0, h / 1920.0)
+        if w * 1920 > h * 1080:
+            s = math.sqrt((w / 1080.0) * (h / 1920.0))
+        lift = max(0.0, h * 0.5 - 480.0 * s) * 0.218
+        return s, h - lift
 
     def _build_text(self) -> None:
-        s = self.width / 360.0
+        s, _ = self._auto_layout()
         song = self.settings.song_name or self.chart.song_name or "Untitled"
         artist = self.settings.artist or ""
-        # The copyright mark is user-supplied; this is not an official
-        # renderer, so nothing is baked into the code.
         copy_text = (self.settings.copyright_text or "").strip()
+        # PE TrackName uses Best Fit (3–53) in a fixed-width box.
+        lo, hi = max(1, round(3 * s)), max(1, round(53 * s))
+        max_width = 491.3633 * s
+        while lo < hi:
+            size = (lo + hi + 1) // 2
+            if self.assets.text.measure(song, size) <= max_width:
+                lo = size
+            else:
+                hi = size - 1
+        px = max(1, round(24 * s))
         self._text_lines = {
-            # Measured on the device capture (1080x1920): song ink 161x44,
-            # artist ink ~22 px, copyright ink ~23 px.  The PC prefab
-            # (sharedassets8 AutoPlay/Panel) uses 53 / 24 / 24.
-            "song": self.assets.text.add(song, max(1, round(17.8 * s))),
-            "artist": self.assets.text.add(artist, max(1, round(8.0 * s))) if artist else None,
-            "copy": self.assets.text.add(copy_text, max(1, round(8.0 * s))) if copy_text else None,
+            "song": self.assets.text.add(song, lo),
+            "artist": self.assets.text.add(artist, px) if artist else None,
+            "copy": self.assets.text.add(copy_text, px) if copy_text else None,
         }
 
     def _draw_text(
@@ -285,6 +365,14 @@ class Renderer:
         st = self.settings
         w, h = self.width, self.height
         raw_time = time_seconds
+        intro_t = raw_time + st.intro_preroll if st.intro else -1.0
+        outro_t = raw_time - st.outro_start if st.outro and st.outro_start is not None else -1.0
+        # An opaque white card replaces the entire playfield, including its HUD.
+        if outro_t >= watch.OUTRO_TOTAL or 0.0 <= intro_t <= watch.INTRO_FADE_START:
+            self.card.begin()
+            self._draw_watch_cards(intro_t, outro_t)
+            self.card.flush(w, h)
+            return
         chart_time_raw = raw_time - chart.chart_delay - st.offset
         time_seconds = max(0.0, chart_time_raw)
 
@@ -349,11 +437,23 @@ class Renderer:
         import os as _os
 
         _split = bool(_os.environ.get("RIZREC_DEBUG_SPLIT"))
+        _timing = bool(_os.environ.get("RIZREC_SECTION_TIMES"))
+        _t_last = [time.perf_counter()]
+        _t_times: dict[str, float] = {}
 
         def _flush(label: str) -> None:
             if _split:
                 mesh.flush(w, h, circle)
                 print("section", label, "err", self.ctx.error, flush=True)
+            if _timing:
+                now = time.perf_counter()
+                _t_times[label] = (now - _t_last[0]) * 1000.0
+                _t_last[0] = now
+                if label == "hitfx":
+                    print(
+                        "sections " + " ".join(f"{k}={v:.1f}" for k, v in _t_times.items()),
+                        flush=True,
+                    )
 
         # 1. background -------------------------------------------------
         mesh.quad(0, 0.0, 0.0, w, h, _rgba(c0), _rgba(c0_in), 0)
@@ -369,9 +469,11 @@ class Renderer:
         ahead = 8.0 / window_speed
         behind = 3.0 / window_speed
         cwin: dict[int, tuple[float, float]] = {}
+        native_floors: dict[int, float] = {}
         for canvas in chart.canvases:
             base = canvas.native_floor_at(time_seconds)
             cwin[canvas.index] = (base - behind, base + ahead)
+            native_floors[canvas.index] = base
 
         def _window_overlaps(pa, pb) -> bool | None:
             wa = cwin.get(pa.canvas)
@@ -392,15 +494,22 @@ class Renderer:
                 mesh.quad(TEX_CIRCLE, x - r, y - r, x + r, y + r, col, mode=1)
                 return
             mesh.line_strip(
-                [p[0] for p in run],
-                [p[1] for p in run],
-                [p[2] for p in run],
+                run,
                 w,
                 cap_start=cap_start,
                 cap_end=cap_end,
             )
 
         y_scale = h * scene_scale * flow * scale
+        rev_floor: dict[int, float] = {}
+        if not st.pe_rings:
+            # The previous renderer adds rings when reverse flow crosses old lines.
+            for canvas in chart.canvases:
+                if not canvas.speed_values:
+                    continue
+                si = max(0, bisect.bisect_right(canvas.speed_times, time_seconds) - 1)
+                if canvas.speed_values[si] < 0.0:
+                    rev_floor[canvas.index] = canvas.floor_at(time_seconds)
         for line in chart.draw_lines:
             if len(line.points) < 2:
                 continue
@@ -421,12 +530,14 @@ class Renderer:
                 judge_y - lo * y_scale < top_cull or judge_y - hi * y_scale > h
             ):
                 continue
+            pts = line.points
+            outer = _window_overlaps(pts[0], pts[-1])
+            if outer is False:
+                continue
             overlay = color_at(line.line_color, tick)
             line_width = line_w
-            pts = line.points
             proj = []
             colors = []
-            raw_colors = []
             for pt in pts:
                 cp = cpos.get(pt.canvas)
                 if cp is None:
@@ -439,20 +550,17 @@ class Renderer:
                     )
                 )
                 colors.append(pt.color.mix(overlay) if overlay is not None else pt.color)
-                raw_colors.append(pt.color)
             if proj is None:
                 continue
             ys = [p[1] for p in proj]
             if max(ys) < top_cull or min(ys) > h:
                 continue
 
-            outer = _window_overlaps(pts[0], pts[-1])
             is_two_dot = len(pts) == 2
             run: list[tuple] = []
             run_w = line_width
             run_cap_start = True
             prev_static = False
-            prev_end_col = None
             prev_end_raw = None
             prev_ease = None
 
@@ -460,7 +568,6 @@ class Renderer:
                 p, q = pts[i], pts[i + 1]
                 x1, y1 = proj[i]
                 x2, y2 = proj[i + 1]
-                lc1, lc2 = _rgba(colors[i]), _rgba(colors[i + 1])
                 screen = not (max(y1, y2) < top_cull or min(y1, y2) > h)
 
                 if outer is None:
@@ -475,10 +582,13 @@ class Renderer:
                     _flush_run(run, run_w)
                     run = []
                     prev_static = False
-                    prev_end_col = None
                     prev_end_raw = None
                     continue
 
+                c1_seg, c2_seg = colors[i], colors[i + 1]
+                same_color = c1_seg == c2_seg
+                lc1 = _rgba(c1_seg)
+                lc2 = lc1 if same_color else _rgba(c2_seg)
                 # A true chart "dot": the same addressed point twice.
                 if (
                     is_two_dot
@@ -486,10 +596,7 @@ class Renderer:
                     and p.time == q.time
                     and p.x == q.x
                     and p.fp == q.fp
-                    and colors[i].r == colors[i + 1].r
-                    and colors[i].g == colors[i + 1].g
-                    and colors[i].b == colors[i + 1].b
-                    and colors[i].a == colors[i + 1].a
+                    and same_color
                 ):
                     _flush_run(run, run_w)
                     run = []
@@ -541,10 +648,11 @@ class Renderer:
                     and p.color == q.color
                 )
                 affine = p.ease == 0 or x1 == x2 or p.ease in (13, 14)
-                frm = ease(p.ease, 0.0)
-                to = ease(p.ease, 1.0)
-                px = x1 + (x2 - x1) * frm
-                endx = x1 + (x2 - x1) * to
+                curve = _LINE_EASE[p.ease] if 0 <= p.ease < len(_LINE_EASE) else _LINE_STEPS
+                frm, to = curve[0], curve[-1]
+                dx, dy = x2 - x1, y2 - y1
+                px = x1 + dx * frm
+                endx = x1 + dx * to
 
                 # ease13/14 跳变是一条独立细线，run 在接缝处断开。
                 src_x = None
@@ -573,43 +681,29 @@ class Renderer:
                 elif affine:
                     if abs(run[-1][0] - px) > 1e-9 or abs(run[-1][1] - y1) > 1e-9:
                         run.append((px, y1, lc1))
-                    last = ((100 - 1) // stride) * stride
-                    ex = (to - frm) * (x2 - x1)
+                    last = (99 // stride) * stride
+                    ex = (to - frm) * dx
                     step = stride
                     while step <= last:
                         if step > 2 * stride and step < last - stride:
                             step = last - stride
-                        t = step / 100.0
-                        run.append(
-                            (
-                                px + ex * t,
-                                y1 + (y2 - y1) * t,
-                                _rgba(colors[i].lerp(colors[i + 1], t)),
-                            )
-                        )
+                        t = _LINE_STEPS[step]
+                        col = lc1 if same_color else _rgba(c1_seg.lerp(c2_seg, t))
+                        run.append((px + ex * t, y1 + dy * t, col))
                         step += stride
                     run.append((endx, y2, lc2))
                 else:
-                    samples = []
-                    for step in range(stride, 100, stride):
-                        t = step / 100.0
-                        samples.append(
-                            (
-                                x1 + (x2 - x1) * ease(p.ease, t),
-                                y1 + (y2 - y1) * t,
-                                _rgba(colors[i].lerp(colors[i + 1], t)),
-                            )
-                        )
-                    samples.append((endx, y2, lc2))
-                    if merge:
-                        run.extend(samples)
-                    else:
+                    if not merge:
                         _flush_run(run, run_w, cap_start=run_cap_start)
                         run_w = seg_w
-                        run = [(px, y1, lc1), *samples]
+                        run = [(px, y1, lc1)]
                         run_cap_start = True
+                    for step in range(stride, 100, stride):
+                        t = _LINE_STEPS[step]
+                        col = lc1 if same_color else _rgba(c1_seg.lerp(c2_seg, t))
+                        run.append((x1 + dx * curve[step], y1 + dy * t, col))
+                    run.append((endx, y2, lc2))
                 prev_static = static
-                prev_end_col = lc2
                 prev_end_raw = q.color
                 prev_ease = p.ease
 
@@ -674,7 +768,7 @@ class Renderer:
                 y1,
                 col,
                 col_in,
-                mode=1,
+                mode=4 if st.pe_notes else 1,
                 uv=(0.0, v0, 1.0, v1),
             )
 
@@ -788,13 +882,26 @@ class Renderer:
             for x, sy, d, fade in tap_bgs:
                 _head_quad(TEX_NOTEBG, x, sy, d, (1.0, 1.0, 1.0, fade), mode=0)
             for x, sy, d, fade, col in tap_fills:
-                _head_quad(TEX_CIRCLE, x, sy, d, _rgba(col[0], fade), _rgba(col[1], fade))
+                _head_quad(TEX_CIRCLE, x, sy, d, _rgba(col[0], fade), _rgba(col[1], fade),
+                           mode=4 if st.pe_notes else 1)
 
-        # Cross-type stacks do not interleave: hold < drag < tap.  Inside a
-        # hold note the white core sits on top of the body, and notes are drawn
-        # oldest first (a later hold's edges stay above an earlier hold's fill).
-        for rec in hold_notes:
-            _draw_hold_note(rec)
+        # PE depth offsets belong to the sprites, not to an entire Hold.
+        if st.pe_notes:
+            for x, sy, u, fade, body in hold_notes:
+                _head_quad(TEX_NOTEBG, x, sy, 0.48 * u, (1.0, 1.0, 1.0, fade), mode=0)
+            for _, _, _, _, body in hold_notes:
+                if body is not None:
+                    _hold_edges(body)
+            for _, _, _, _, body in hold_notes:
+                if body is not None:
+                    _hold_fill(body)
+            for x, sy, u, fade, _ in hold_notes:
+                _head_quad(TEX_CIRCLE, x, sy, 0.3264 * u, (0.0, 0.0, 0.0, fade))
+            for x, sy, u, fade, _ in hold_notes:
+                _head_quad(TEX_CIRCLE, x, sy, 0.2304 * u, (1.0, 1.0, 1.0, fade))
+        else:
+            for rec in hold_notes:
+                _draw_hold_note(rec)
         _draw_drag_rings()
         _draw_tap_stack()
         _flush("notes")
@@ -802,22 +909,56 @@ class Renderer:
         # 7. judge rings (above the notes) --------------------------------
         ring_r = 0.3125 * unit * scale
         timing = chart.timing
-        # Reverse-flow canvases at this instant: index -> current floor.
-        rev_floor: dict[int, float] = {}
-        for canvas in chart.canvases:
-            if not canvas.speed_values:
-                continue
-            si = bisect.bisect_right(canvas.speed_times, time_seconds) - 1
-            if si < 0:
-                si = 0
-            if canvas.speed_values[si] < 0.0:
-                rev_floor[canvas.index] = canvas.floor_at(time_seconds)
-        for line in chart.lines:
+        ring_buckets = self._pe_ring_buckets if st.pe_rings else self._ring_buckets
+        cand = ring_buckets.get(int(time_seconds // self._bucket_secs))
+        ring_tick = _f32(tick)
+        if st.pe_rings:
+            ring_ahead = _f32(8.0 / _f32(window_speed))
+            ring_behind = _f32(3.0 / _f32(window_speed))
+        if rev_floor and not st.pe_rings:
+            cand_set = set(cand or ())
+            for ci in rev_floor:
+                cand_set.update(self._ring_by_canvas.get(ci, ()))
+            cand = sorted(cand_set)
+        for i in (cand or ()):
+            line = chart.lines[i]
             pts = line.points
             if not pts or not line.ring_color:
                 continue
             rx = None
-            if pts[0].time <= tick <= pts[-1].time:
+            if st.pe_rings:
+                ticks = self._pe_ring_ticks[i]
+                if len(pts) < 2 or ring_tick < ticks[0] or ring_tick > ticks[-1]:
+                    continue
+                first, last = pts[0], pts[-1]
+                floor0, floor1 = native_floors.get(first.canvas), native_floors.get(last.canvas)
+                if floor0 is None or floor1 is None:
+                    continue
+                f0, f1 = _f32(first.fp), _f32(last.fp)
+                floor0, floor1 = _f32(floor0), _f32(floor1)
+                if f0 > _f32(floor0 + ring_ahead) and f1 > _f32(floor1 + ring_ahead):
+                    continue
+                if f0 < _f32(floor0 - ring_behind) and f1 < _f32(floor1 - ring_behind):
+                    continue
+                idx = max(1, bisect.bisect_left(ticks, ring_tick))
+                p, q = pts[idx - 1], pts[idx]
+                cp0, cp1 = cpos.get(p.canvas), cpos.get(q.canvas)
+                if cp0 is None or cp1 is None:
+                    continue
+                if p.canvas == q.canvas:
+                    floor = native_floors[p.canvas]
+                    num = _f32(_f32(floor) - _f32(p.fp))
+                    den = _f32(_f32(q.fp) - _f32(p.fp))
+                else:
+                    # In this projection the judge Y is zero relative to the field.
+                    a = _f32(_f32(p.fp) - _f32(native_floors[p.canvas]))
+                    b = _f32(_f32(q.fp) - _f32(native_floors[q.canvas]))
+                    num, den = -a, _f32(b - a)
+                ev = _pe_ring_progress(p.ease, num, den)
+                x0 = half_w + p.x * scale * field_w + cp0[0]
+                x1 = half_w + q.x * scale * field_w + cp1[0]
+                rx = x0 + (x1 - x0) * ev
+            elif pts[0].time <= tick <= pts[-1].time:
                 idx = bisect.bisect_right(line.times, tick)
                 if idx <= 0 or idx >= len(pts):
                     continue
@@ -859,10 +1000,15 @@ class Renderer:
                 if rx is None:
                     continue
             # 环色只取 judgeRingColor，不混线色。
-            ring_col = _ring_color_at(line.ring_color, tick)
-            if ring_col is None or ring_col.a == 0:
+            if st.pe_rings:
+                red, green, blue, alpha = _pe_ring_rgba(line.ring_color, ring_tick)
+            else:
+                ring_col = _ring_color_at(line.ring_color, tick)
+                if ring_col is None:
+                    continue
+                red, green, blue, alpha = _rgba(ring_col)
+            if alpha <= 0.0:
                 continue
-            alpha = ring_col.a / 255.0
             # 520px 以下用贴图环，520→760px 交叉到解析环。
             ring_px = ring_r * 2.0
             blend = (ring_px - 520.0) / 240.0
@@ -874,7 +1020,7 @@ class Renderer:
                     judge_y - ring_r,
                     rx + ring_r,
                     judge_y + ring_r,
-                    _tint(ring_col, alpha * (1.0 - blend)),
+                    (red, green, blue, alpha * (1.0 - blend)),
                     mode=1,
                 )
             if blend > 0.0:
@@ -884,7 +1030,7 @@ class Renderer:
                     judge_y - ring_r,
                     rx + ring_r,
                     judge_y + ring_r,
-                    _tint(ring_col, alpha * blend),
+                    (red, green, blue, alpha * blend),
                     mode=3,
                 )
         _flush("rings")
@@ -924,23 +1070,17 @@ class Renderer:
         # normal play (``full`` HUD) does not draw it at all (verified on the
         # 2026-11-25 device recordings).
         if self.settings.show_watermark and st.hud_mode != "full" and hud_alpha > 0.002:
-            s = w / 360.0
-            pad = 22.0 * s
-            bottom = h - 36.67 * s
-            self._draw_text(self._text_lines.get("song"), pad, bottom, effect_color, "left",
-                            0.95 * hud_alpha)
-            self._draw_text(
-                self._text_lines.get("artist"), pad, h - 57.0 * s, effect_color, "left",
-                0.95 * hud_alpha
-            )
-            self._draw_text(
-                self._text_lines.get("copy"),
-                w - 20.3 * s,
-                h - 34.3 * s,
-                Color(0, 0, 0, 255),
-                "right",
-                0.298 * hud_alpha,
-            )
+            s, bottom = self._auto_layout()
+            # PE sets the HUD color at the transition's endpoints; only HitFX interpolate it.
+            hud_theme = theme.transition.inside_theme if theme.transition else theme.active_theme
+            hud_color = chart.theme_color(hud_theme, 2)
+            self._draw_text(self._text_lines.get("song"), (312.0 - 491.3633 / 2.0) * s,
+                            bottom + 5.0 * s, hud_color, "left", hud_alpha)
+            self._draw_text(self._text_lines.get("artist"), (236.93 - 341.23 / 2.0) * s,
+                            bottom - 65.0 * s, hud_color, "left", hud_alpha)
+            # Copyright is not in PE's theme-colored Graphics list.
+            self._draw_text(self._text_lines.get("copy"), w - 60.74927 * s, bottom + 3.0 * s,
+                            Color(0, 0, 0, 76), "right", hud_alpha)
 
         mesh.flush(w, h, circle)
         if _split:
@@ -949,36 +1089,33 @@ class Renderer:
         # 12. normal-play HUD (only outside auto) ------------------------
         card = self.card
         card.begin()
-        if st.hud_mode == "full":
-            # 无 intro 时 HUD 静止；有 intro 时入场跟关卡时间轴（不受谱面 offset 影响）。
-            if st.intro:
-                hud_t = raw_time - (-st.intro_preroll + watch.INTRO_TOTAL)
-            else:
-                hud_t = 10.0
-            hud_alpha = hud.hud_fade(hud_t)
-            if hud_alpha > 0.002:
-                self.hud.prepare(chart)
-                y_off = hud.hud_enter_offset(hud_t)
-                self.hud.draw(card, time_seconds, self._watch_accent(tick), hud_alpha,
-                              y_off=y_off, anim_t=hud_t)
-        # Watch card (level intro / outro overlay), on top of the HUD.
-        if st.intro:
-            elapsed = raw_time + st.intro_preroll
-            if 0.0 <= elapsed < watch.INTRO_CONTENT_TOTAL:
-                self.watch_card.draw_intro(
-                    card, elapsed, self._watch_meta(), self._watch_accent(0.0),
-                    st.cover_path, show_pill=st.hud_mode == "auto",
-                )
-        if st.outro and st.outro_start is not None:
-            elapsed = raw_time - st.outro_start
-            if 0.0 <= elapsed < watch.OUTRO_TOTAL:
-                self.watch_card.draw_outro(
-                    card, elapsed, self._watch_accent(
-                        chart.timing.seconds_to_tick(max(0.0, st.outro_start))
-                    ),
-                    st.cover_path,
-                )
+        if st.hud_mode == "full" and hud_alpha > 0.002:
+            canvas_t = raw_time + st.intro_preroll
+            y_off = watch.intro_hud_offset(canvas_t - watch.INTRO_HUD_START) if st.intro else 0.0
+            hint_t = canvas_t - watch.INTRO_PAUSE_HINT_START if st.intro else -1.0
+            self.hud.prepare(chart)
+            self.hud.draw(card, time_seconds, self._watch_accent(tick), hud_alpha,
+                          y_off=y_off, hint_t=hint_t)
+        # PE's higher-order card Canvas covers the fixed HUD on the way out;
+        # the actual HUD deactivation is after the retained landing frame.
+        self._draw_watch_cards(intro_t, outro_t)
         card.flush(w, h)
+
+    def _draw_watch_cards(self, intro_t: float, outro_t: float) -> None:
+        st = self.settings
+        card = self.card
+        if 0.0 <= intro_t < watch.INTRO_CONTENT_TOTAL:
+            self.watch_card.draw_intro(
+                card, intro_t, self._watch_meta(), self._watch_accent(0.0),
+                st.cover_path, show_pill=st.hud_mode == "auto",
+            )
+        if outro_t >= 0.0 and st.outro_start is not None:
+            tick = self.chart.timing.seconds_to_tick(max(0.0, st.outro_start))
+            accent = self._watch_accent(tick)
+            play = st.hud_mode == "full"
+            self.watch_card.draw_outro(card, outro_t, accent, st.cover_path, play=play)
+            if play:
+                self.all_perfect.draw(card, self.watch_card, outro_t, accent, st.cover_path)
 
     # ------------------------------------------------------------------
     # drawing helpers

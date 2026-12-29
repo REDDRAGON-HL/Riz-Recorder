@@ -127,7 +127,7 @@ def _travel_table(speed_key: int) -> array:
         v = nv if nv > 0.0 else 0.0
         offset += dt * v
         out.append(offset)
-    if len(_travel_tables) > 2048:
+    if len(_travel_tables) > 16384:
         _travel_tables.clear()
     _travel_tables[speed_key] = out
     return out

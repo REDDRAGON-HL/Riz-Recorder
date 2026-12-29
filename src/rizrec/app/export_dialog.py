@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import threading
+from dataclasses import replace
 
 from PySide6.QtCore import QThread, Signal, Qt
 from PySide6.QtWidgets import (
@@ -20,7 +21,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
-    QProgressDialog,
     QPushButton,
     QSlider,
     QSpinBox,
@@ -29,7 +29,8 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.chart import load_chart
-from ..core.export import export_video
+from ..core.export import export_video, validate_export_size
+from ..core.export.video_export import ExportCancelled
 from ..paths import resource_root
 from .library import ChartEntry, difficulty_of
 from .timefmt import TimeSpinBox
@@ -73,39 +74,65 @@ def _combo_value(combo: QComboBox) -> str:
 class ExportWorker(QThread):
     # index, message, per-file fraction (0..1, -1 when the message carries none)
     progress = Signal(int, str, float)
+    file_started = Signal(int)
     file_done = Signal(int, str)
+    file_failed = Signal(int, str)
     done = Signal(bool, str)
 
-    _FRACTION_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
+    _FRACTION_RE = re.compile(r"^\s*(\d+)/(\d+)\s+\d+(?:\.\d+)?\s+fps\b")
 
-    def __init__(self, entries: list[ChartEntry], cfg: dict):
+    def __init__(self, entries: list[ChartEntry], cfg: dict, *, first_id: int = 0):
         super().__init__()
-        # One job per (entry, config): a second "导出" while this thread is
-        # still running is appended here instead of starting a second worker.
-        # Two workers used to fight over GLFW/ffmpeg (hang) and overwrite the
-        # task list, which froze the first row's progress bar.
-        self._jobs: list[tuple[ChartEntry, dict]] = [(e, dict(cfg)) for e in entries]
+        self._jobs: list[tuple[ChartEntry, dict] | None] = [(replace(e), dict(cfg)) for e in entries]
+        self._first_id = first_id
+        self._next = 0
         self._lock = threading.Lock()
-        self._cancelled = False
+        self._accepting = True
+        self._stopping = False
+        self._active: tuple[int, threading.Event] | None = None
 
-    def add(self, entries: list[ChartEntry], cfg: dict) -> None:
+    def add(self, entries: list[ChartEntry], cfg: dict) -> bool:
         with self._lock:
-            self._jobs.extend((e, dict(cfg)) for e in entries)
+            if not self._accepting:
+                return False
+            self._jobs.extend((replace(e), dict(cfg)) for e in entries)
+            return True
 
-    def cancel(self) -> None:
-        self._cancelled = True
+    def discard(self, task_id: int) -> bool:
+        with self._lock:
+            if self._active is not None and self._active[0] == task_id:
+                self._active[1].set()
+                return True
+            index = task_id - self._first_id
+            if self._next <= index < len(self._jobs) and self._jobs[index] is not None:
+                self._jobs[index] = None
+                return True
+            return False
+
+    def stop(self) -> None:
+        with self._lock:
+            self._accepting = False
+            self._stopping = True
+            if self._active is not None:
+                self._active[1].set()
 
     def run(self) -> None:
-        index = 0
-        try:
-            while True:
-                with self._lock:
-                    if index >= len(self._jobs):
-                        break
-                    entry, cfg = self._jobs[index]
-                if self._cancelled:
-                    self.done.emit(False, "已取消")
-                    return
+        failures = []
+        while True:
+            with self._lock:
+                if self._stopping or self._next >= len(self._jobs):
+                    self._accepting = False
+                    break
+                index = self._first_id + self._next
+                job = self._jobs[self._next]
+                self._next += 1
+                if job is None:
+                    continue
+                token = threading.Event()
+                self._active = (index, token)
+            entry, cfg = job
+            self.file_started.emit(index)
+            try:
                 # UI settings are authoritative; stale per-entry overrides used
                 # to make the export range appear to work only sometimes.
                 chart = load_chart(entry.chart_path)
@@ -131,11 +158,10 @@ class ExportWorker(QThread):
                     # The frame log is "  done/total  .. fps  ETA ..": turn it
                     # into a per-file fraction so the task bar advances inside
                     # a file instead of only per entry.
-                    frac = -1.0
-                    found = self._FRACTION_RE.findall(msg)
-                    if found:
-                        done, count = found[-1]
-                        frac = int(done) / max(1, int(count))
+                    if msg.startswith("完成:"):
+                        return
+                    match = self._FRACTION_RE.match(msg)
+                    frac = int(match[1]) / max(1, int(match[2])) if match else -1.0
                     self.progress.emit(i, msg, frac)
 
                 report(f"导出 {song} …")
@@ -172,16 +198,31 @@ class ExportWorker(QThread):
                     illustrator=entry.illustrator or cfg.get("illustrator", ""),
                     designer=entry.designer or cfg.get("designer", ""),
                     progress=report,
+                    cancelled=token,
+                    background=True,
                 )
+            except ExportCancelled:
+                continue
+            except Exception as exc:
+                message = str(exc) or type(exc).__name__
+                failures.append(message)
+                self.file_failed.emit(index, message)
+            else:
                 self.file_done.emit(index, out_path)
-                report(f"完成 {os.path.basename(out_path)}")
-                index += 1
+            finally:
+                with self._lock:
+                    self._active = None
+        if self._stopping:
+            self.done.emit(False, "已停止导出")
+        elif failures:
+            self.done.emit(False, f"导出结束，{len(failures)} 项失败：{failures[0]}")
+        else:
             self.done.emit(True, "全部导出完成")
-        except Exception as exc:  # pragma: no cover - depends on files/codecs
-            self.done.emit(False, str(exc))
 
 
 class ExportDialog(QDialog):
+    export_requested = Signal(list, dict)
+
     def __init__(self, entries: list[ChartEntry], parent: QWidget | None = None,
                  defaults: dict | None = None):
         super().__init__(parent)
@@ -282,6 +323,7 @@ class ExportDialog(QDialog):
         self.color_mode.addItem("full（4:2:0 全范围）", "full")
         self.color_mode.addItem("master（4:4:4 精确颜色）", "master")
         self.color_mode.addItem("compat（4:2:0 TV）", "compat")
+        self.color_mode.addItem("快速（GPU 4:2:0 全范围）", "fast")
         _set_combo_data(self.color_mode, d.get("color_mode", "full"))
         vf.addRow("颜色", self.color_mode)
         matched = None
@@ -374,8 +416,6 @@ class ExportDialog(QDialog):
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
 
-        self.worker: ExportWorker | None = None
-
     def _volume_input(self, form: QFormLayout, label: str, value: int) -> QSpinBox:
         spin = QSpinBox()
         spin.setRange(0, 100)
@@ -434,6 +474,13 @@ class ExportDialog(QDialog):
         }
 
     def start_export(self) -> None:
+        cfg = self._config()
+        try:
+            validate_export_size(cfg["width"], cfg["height"], cfg["color_mode"])
+            os.makedirs(cfg["out_dir"], exist_ok=True)
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, "导出设置", str(exc))
+            return
         if len(self.entries) == 1:
             entry = self.entries[0]
             if self.chart_path.text().strip():
@@ -442,30 +489,5 @@ class ExportDialog(QDialog):
             entry.cover_path = self.cover_path.text().strip()
             entry.illustrator = self.illustrator.text().strip()
             entry.designer = self.designer.text().strip()
-        os.makedirs(self._config()["out_dir"], exist_ok=True)
-        self.setEnabled(False)
-        self.worker = ExportWorker(self.entries, self._config())
-        progress = QProgressDialog("准备导出…", "取消", 0, len(self.entries), self)
-        progress.setWindowTitle("批量导出")
-        progress.setMinimumDuration(0)
-        progress.setAutoClose(False)
-
-        def on_progress(index: int, msg: str, frac: float) -> None:
-            progress.setValue(index)
-            pct = f" ({frac * 100:.0f}%)" if frac >= 0.0 else ""
-            progress.setLabelText(f"[{index + 1}/{len(self.entries)}] {msg}{pct}")
-
-        self.worker.progress.connect(on_progress)
-        self.worker.done.connect(lambda ok, msg: self._finish(progress, ok, msg))
-        progress.canceled.connect(self.worker.cancel)
-        self.worker.start()
-
-    def _finish(self, progress: QProgressDialog, ok: bool, msg: str) -> None:
-        progress.setValue(progress.maximum())
-        progress.close()
-        self.setEnabled(True)
-        if ok:
-            QMessageBox.information(self, "导出完成", msg)
-            self.accept()
-        else:
-            QMessageBox.critical(self, "导出失败", msg)
+        self.export_requested.emit(self.entries, cfg)
+        self.accept()

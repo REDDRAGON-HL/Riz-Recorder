@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from bisect import bisect_right
 
 import moderngl
 import numpy as np
-from PySide6.QtCore import QEvent, QRect, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QRect, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (
@@ -29,6 +30,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -40,14 +42,16 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.audio import AudioPlayer
+from ..core.export.audio_mix import SAMPLE_RATE, decode_float
 from ..core.chart import load_chart
 from ..core.chart.chart import NOTE_DRAG
+from ..core.export import validate_export_size
 from ..core.render.assets import AssetStore
 from ..core.render import watch
 from ..core.render.renderer import RenderSettings, Renderer
 from ..paths import data_root, resource_root
 from .export_dialog import ExportDialog, ExportWorker
-from .library import ChartEntry, import_paths, match_cover
+from .library import AUDIO_EXTS, IMAGE_EXTS, ChartEntry, import_paths, match_sibling_assets
 from .timefmt import TimeSpinBox, fmt_time as _fmt_time
 
 ROOT = data_root()
@@ -88,6 +92,7 @@ QListWidget::item:selected { background: #4262c8; }
 QListWidget#tasks { outline: 0; }
 QListWidget#tasks::item { border: none; outline: 0; background: transparent; }
 QListWidget#tasks::item:selected { background: transparent; }
+QListWidget#tasks QPushButton:disabled { color: #7d8597; }
 QListWidget#nav { background: #101218; border: none; border-right: 1px solid #2a2f3a;
     border-radius: 0; padding: 10px 8px; outline: 0; }
 QListWidget#nav::item { padding: 9px 12px; margin: 2px 0; border-radius: 6px; color: #c8cfdd; }
@@ -204,6 +209,8 @@ class PreviewGL(QOpenGLWidget):
         self._scene_ms_fbo = None
         self._scene_ms_tex = None
         self._scene_size = (0, 0)
+        self._scene_time: float | None = None
+        self._scene_settings: dict | None = None
         self.aspect = 9.0 / 16.0
         # MSAA level for the preview scene: 8x while paused (inspection),
         # 4x while playing (an 8x buffer is fill-rate bound on Intel iGPUs and
@@ -219,6 +226,11 @@ class PreviewGL(QOpenGLWidget):
 
     def initializeGL(self) -> None:
         self.ctx = moderngl.create_context(require=330)
+        self.renderer = None
+        self._scene_fbo = self._scene_tex = None
+        self._scene_ms_fbo = self._scene_ms_tex = None
+        self._scene_size = (0, 0)
+        self._scene_time = None
         self._presenter = _Presenter(self.ctx)
         self.assets = AssetStore(self.ctx, ASSETS)
         if self.chart is not None:
@@ -244,27 +256,34 @@ class PreviewGL(QOpenGLWidget):
             self._scene_ms_tex = None
             self._scene_ms_fbo = None
         self._scene_size = (w, h)
+        self._scene_time = None
 
     def _create_renderer(self) -> None:
-        if self.ctx is None or self.chart is None:
+        if self.ctx is None:
             return
-        # Renderer creates a program/VAO/buffers, so the GL context must be
-        # current even when this is triggered by a UI action rather than paint.
+        # Rebuild and release GL buffers with the widget's context current.
         self.makeCurrent()
         try:
-            self.renderer = Renderer(
-                self.ctx, self.chart, self.assets, 1080, 1920, self.settings
-            )
+            self._scene_time = None
+            if self.renderer is not None:
+                self.renderer.release()
+                self.renderer = None
+            if self.chart is not None:
+                self.renderer = Renderer(
+                    self.ctx, self.chart, self.assets, 1080, 1920, self.settings
+                )
         finally:
             self.doneCurrent()
 
     def set_chart(self, chart) -> None:
         self.chart = chart
-        self.settings.song_name = chart.song_name or "Untitled"
+        if chart is not None:
+            self.settings.song_name = chart.song_name or "Untitled"
         self._create_renderer()
         self.update()
 
     def settings_changed(self, rebuild_text: bool = False) -> None:
+        self._scene_time = None
         if self.renderer is not None:
             self.renderer.settings = self.settings
             if rebuild_text:
@@ -298,23 +317,24 @@ class PreviewGL(QOpenGLWidget):
         y = (fh - h) // 2
 
         self._ensure_scene(w, h)
-        scene_target = self._scene_ms_fbo or self._scene_fbo
-        scene_target.use()
-        self.ctx.viewport = (0, 0, w, h)
-        self.ctx.clear(0.02, 0.02, 0.03, 1.0)
-        self.ctx.enable(moderngl.BLEND)
-        # Qt's compositor rewrites GL blend state behind moderngl's cache.
-        # Toggle through another pair so the straight-alpha blend is really set.
-        self.ctx.blend_func = (moderngl.ONE, moderngl.ZERO)
-        self.ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA)
-        self.renderer.resize(w, h)
         now = time.perf_counter()
-        self.renderer.render(self.current_time)
-        # No per-frame ctx.finish(): the resolve copy and the presenter draw are
-        # ordered on the GPU by GL itself, and forcing a full sync here made the
-        # GUI thread wait out the whole frame before Qt could run again.
-        if self._scene_ms_fbo is not None:
-            self.ctx.copy_framebuffer(self._scene_fbo, self._scene_ms_fbo)
+        if self._scene_time != self.current_time or self._scene_settings != vars(self.settings):
+            scene_target = self._scene_ms_fbo or self._scene_fbo
+            scene_target.use()
+            self.ctx.viewport = (0, 0, w, h)
+            self.ctx.clear(0.02, 0.02, 0.03, 1.0)
+            self.ctx.enable(moderngl.BLEND)
+            # Qt can change blend state outside ModernGL's cache.
+            self.ctx.blend_func = (moderngl.ONE, moderngl.ZERO)
+            self.ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA)
+            self.renderer.resize(w, h)
+            self.renderer.render(self.current_time)
+            if self._scene_ms_fbo is not None:
+                self.ctx.copy_framebuffer(self._scene_fbo, self._scene_ms_fbo)
+            self._scene_time = self.current_time
+            if self._scene_settings != vars(self.settings):
+                self.renderer.prepare_outro()
+                self._scene_settings = vars(self.settings).copy()
         if self._last_paint is not None:
             self.last_frame_ms = (now - self._last_paint) * 1000.0
         self._last_paint = now
@@ -362,10 +382,12 @@ class TaskRow(QWidget):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(10, 4, 10, 4)
         self.label = QLabel(text)
+        self.label.setTextFormat(Qt.PlainText)
         # The global `QWidget { background: #14161c }` rule would make the
         # label an opaque block covering the bar (it used to look like the bar
         # was only an outline around the text).
         self.label.setStyleSheet("background: transparent;")
+        self.label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         lay.addWidget(self.label, 1)
 
     def set_progress(self, value: float) -> None:
@@ -406,6 +428,9 @@ class TaskRow(QWidget):
 
 
 class PreviewWindow(QMainWindow):
+    _assets_ready = Signal(int, object, str)
+    _batch_ready = Signal(int, object, str)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Riz Recorder")
@@ -432,10 +457,21 @@ class PreviewWindow(QMainWindow):
         self._anchor_wall = 0.0
         self._updating_slider = False
         self._sfx_cursor = 0.0
+        self._next_playhead_update = 0.0
+        self._next_status_update = 0.0
         self._dirty = True
         self.entries: list[ChartEntry] = []
-        self._tasks: list[dict] = []
-        self.worker = None
+        self._tasks: list[dict | None] = []
+        self.worker: ExportWorker | None = None
+        self._next_worker: ExportWorker | None = None
+        self._exit_after_export = False
+        self._asset_request = 0
+        self._assets_loading = False
+        self._pending_asset_picks: dict[int, str] = {}
+        self._selection_changed = threading.Event()
+        self._assets_ready.connect(self._apply_assets)
+        self._batch_ready.connect(self._finish_batch_import)
+        self._batch_generation = 0
         self._syncing = False
         self.defaults = {
             "song": "", "artist": "", "illustrator": "", "designer": "", "use_meta": True,
@@ -610,6 +646,7 @@ class PreviewWindow(QMainWindow):
         self.r_color.addItem("full（4:2:0 全范围）", "full")
         self.r_color.addItem("master（4:4:4 精确颜色）", "master")
         self.r_color.addItem("compat（4:2:0 TV）", "compat")
+        self.r_color.addItem("快速（GPU 4:2:0 全范围）", "fast")
         vf.addRow("比例", self.r_ratio)
         vf.addRow("宽", self.r_w)
         vf.addRow("高", self.r_h)
@@ -805,7 +842,7 @@ class PreviewWindow(QMainWindow):
         )
         if path:
             self._remember_dir(path)
-            self.cover_edit.setText(path)
+            self._request_assets(path)
 
     def _pick_ffmpeg_dir(self, edit: QLineEdit) -> None:
         path = QFileDialog.getExistingDirectory(self, "选择 ffmpeg 目录", edit.text())
@@ -1095,6 +1132,7 @@ class PreviewWindow(QMainWindow):
         self.set_color.addItem("full（4:2:0 全范围）", "full")
         self.set_color.addItem("master（4:4:4 精确颜色）", "master")
         self.set_color.addItem("compat（4:2:0 TV）", "compat")
+        self.set_color.addItem("快速（GPU 4:2:0 全范围）", "fast")
         svf.addRow("比例", self.set_aspect)
         svf.addRow("宽", self.set_w)
         svf.addRow("高", self.set_h)
@@ -1234,7 +1272,7 @@ class PreviewWindow(QMainWindow):
         )
         if path:
             self._remember_dir(path)
-            self.load_chart(path)
+            self._request_assets(path)
 
     def pick_audio(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -1243,10 +1281,7 @@ class PreviewWindow(QMainWindow):
         )
         if path:
             self._remember_dir(path)
-            self.load_audio(path)
-            row = self.queue.currentRow()
-            if 0 <= row < len(self.entries):
-                self.entries[row].audio_path = path
+            self._request_assets(path)
 
     # -------------------------------------------------------- library
 
@@ -1292,7 +1327,7 @@ class PreviewWindow(QMainWindow):
             if ext in audio_exts:
                 if 0 <= row < len(self.entries):
                     self.entries[row].audio_path = path
-                    self.load_audio(path)
+                    self._request_assets(self.entries[row].chart_path, self.entries[row])
             elif ext in image_exts:
                 if 0 <= row < len(self.entries):
                     self.entries[row].cover_path = path
@@ -1301,11 +1336,26 @@ class PreviewWindow(QMainWindow):
                 charts.append(path)
         if not charts:
             return
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            entries = import_paths(list(charts), self.audio_dir)
-        finally:
-            QApplication.restoreOverrideCursor()
+        self.batch_info.setText("正在扫描谱面…")
+        audio_dir = self.audio_dir
+        generation = self._batch_generation
+
+        def scan() -> None:
+            try:
+                entries = import_paths(charts, audio_dir)
+            except Exception as exc:
+                self._batch_ready.emit(generation, [], str(exc))
+            else:
+                self._batch_ready.emit(generation, entries, "")
+
+        threading.Thread(target=scan, daemon=True).start()
+
+    def _finish_batch_import(self, generation: int, entries: list[ChartEntry], error: str) -> None:
+        if generation != self._batch_generation or self._exit_after_export:
+            return
+        if error:
+            self.batch_info.setText(f"导入失败：{error}")
+            return
         if not entries:
             self.status.setText("没有找到可用谱面（需要包含 bPM/lines 的 JSON）")
             return
@@ -1324,16 +1374,7 @@ class PreviewWindow(QMainWindow):
         if not (0 <= row < len(self.entries)):
             return
         entry = self.entries[row]
-        self.load_chart(entry.chart_path)
-        if entry.audio_path and os.path.isfile(entry.audio_path):
-            self.load_audio(entry.audio_path)
-        if entry.song:
-            self.song_edit.setText(entry.song)
-        if entry.artist:
-            self.artist_edit.setText(entry.artist)
-        self.illustrator_edit.setText(entry.illustrator)
-        self.designer_edit.setText(entry.designer)
-        self.cover_edit.setText(entry.cover_path or match_cover(entry.chart_path))
+        self._request_assets(entry.chart_path, entry)
 
     def remove_selected(self) -> None:
         rows = sorted({self.queue.row(item) for item in self.queue.selectedItems()}, reverse=True)
@@ -1345,19 +1386,24 @@ class PreviewWindow(QMainWindow):
             self.queue.setCurrentRow(0)
 
     def clear_queue(self) -> None:
+        self._batch_generation += 1
         self.queue.clear()
         self.entries.clear()
-        self._pause()
-        self.chart = None
-        self.gl.chart = None
-        self.gl.renderer = None
-        self.gl.update()
+        self._asset_request += 1
+        self._selection_changed.set()
+        self._apply_assets(self._asset_request, ("", "", "", None, None, ("", "", "", "")), "")
 
     def _save_defaults(self) -> None:
+        color_mode = self._combo_data(self.set_color)
+        try:
+            validate_export_size(self.set_w.value(), self.set_h.value(), color_mode)
+        except ValueError as exc:
+            self.status.setText(str(exc))
+            return
         self.defaults.update({
             "bgm": self.set_bgm.value() / 100.0,
             "hit": self.set_hit.value() / 100.0,
-            "color_mode": self._combo_data(self.set_color),
+            "color_mode": color_mode,
             "width": self.set_w.value(),
             "height": self.set_h.value(),
             "aspect": self.set_aspect.currentText(),
@@ -1398,18 +1444,22 @@ class PreviewWindow(QMainWindow):
             self._entry_dialog = None
         dlg = ExportDialog([entry], None, self.defaults)
         dlg.setModal(False)
+        dlg.export_requested.connect(self._queue_export)
         dlg.accepted.connect(lambda d=dlg, e=entry: self._save_entry_settings(d, e))
         dlg.show()
         self._entry_dialog = dlg
 
     def _save_entry_settings(self, dlg, entry) -> None:
         entry.settings = dlg._config()
-        self.status.setText("已保存该谱面的独立设置")
+        self.status.setText("已加入导出队列")
         if getattr(self, "_entry_dialog", None) is dlg:
             self._entry_dialog = None
 
     def export_current(self) -> None:
         """Queue the chart shown on the render page, without touching batch."""
+        if self._assets_loading:
+            self.status.setText("正在读取文件，请稍候再加入导出任务")
+            return
         if self.chart is None or not self.current_chart_path:
             self.status.setText("先选择谱面再导出")
             return
@@ -1433,29 +1483,45 @@ class PreviewWindow(QMainWindow):
         self._start_export(entries)
 
     def _start_export(self, entries) -> None:
-        if getattr(self, "_task_placeholder", False):
-            self.task_log.clear()
-            self._task_placeholder = False
         cfg = dict(self.defaults)
         cfg.update(self._render_cfg())
-        os.makedirs(cfg["out_dir"], exist_ok=True)
-        self.nav.setCurrentRow(2)
-        running = self.worker is not None and self.worker.isRunning()
-        if running:
-            # Append to the export already in flight.  Starting a second
-            # worker used to leave the first row's progress frozen (the new
-            # worker replaced `_tasks`) and could hang (two GLFW/ffmpeg
-            # contexts in two threads).
-            self._tasks.extend(self._add_task(entry) for entry in entries)
-            self.worker.add(entries, cfg)
-            self.status.setText("已加入当前导出队列")
+        try:
+            validate_export_size(cfg["width"], cfg["height"], cfg["color_mode"])
+            os.makedirs(cfg["out_dir"], exist_ok=True)
+        except (ValueError, OSError) as exc:
+            self.status.setText(str(exc))
             return
-        self._tasks = [self._add_task(entry) for entry in entries]
-        self.worker = ExportWorker(entries, cfg)
-        self.worker.file_done.connect(self._task_file_done)
-        self.worker.done.connect(self._tasks_done)
-        self.worker.progress.connect(self._task_progress)
-        self.worker.start()
+        self._queue_export(entries, cfg)
+
+    def _queue_export(self, entries, cfg: dict) -> None:
+        if self._task_placeholder:
+            self.task_log.clear()
+            self._task_placeholder = False
+        self.nav.setCurrentRow(2)
+        first_id = len(self._tasks)
+        for index, entry in enumerate(entries, first_id):
+            task = self._add_task(entry)
+            task["id"] = index
+            self._tasks.append(task)
+        target = self._next_worker or self.worker
+        if target is not None and target.add(entries, cfg):
+            return
+        worker = ExportWorker(entries, cfg, first_id=first_id)
+        if self.worker is None:
+            self._run_export_worker(worker)
+        else:
+            # The old worker has stopped accepting jobs but hasn't sent finished yet.
+            self._next_worker = worker
+
+    def _run_export_worker(self, worker: ExportWorker) -> None:
+        self.worker = worker
+        worker.file_started.connect(self._task_started)
+        worker.file_done.connect(self._task_file_done)
+        worker.file_failed.connect(self._task_failed)
+        worker.done.connect(self._tasks_done)
+        worker.progress.connect(self._task_progress)
+        worker.finished.connect(self._task_worker_finished)
+        worker.start(QThread.LowPriority)
 
     def _add_task(self, entry) -> dict:
         item = QListWidgetItem()
@@ -1463,10 +1529,12 @@ class PreviewWindow(QMainWindow):
         row = TaskRow(entry.label)
         h = row.layout()
         label = row.label
-        task = {"label": label, "row": row, "item": item, "deleted": False}
+        label.setText("排队中 · " + entry.label)
+        task = {"label": label, "row": row, "item": item, "name": entry.label, "state": "queued"}
         delete = QPushButton("删除")
         delete.setFixedWidth(64)
         delete.clicked.connect(lambda _=False, t=task: self._remove_task(t))
+        task["delete"] = delete
         play = QPushButton("播放")
         folder = QPushButton("文件夹")
         for btn in (play, folder):
@@ -1477,74 +1545,203 @@ class PreviewWindow(QMainWindow):
         h.addWidget(delete)
         h.addWidget(play)
         h.addWidget(folder)
+        item.setSizeHint(QSize(0, max(row.minimumHeight(), row.sizeHint().height())))
         self.task_log.setItemWidget(item, row)
         return task
 
     def _remove_task(self, task: dict) -> None:
-        task["deleted"] = True
+        index = task["id"]
+        if self._tasks[index] is not task:
+            return
+        if task["state"] in ("queued", "running") and not any(
+            worker is not None and worker.discard(index) for worker in (self.worker, self._next_worker)
+        ):
+            return  # Its result is on the way to the GUI.
+        self._tasks[index] = None
         row = self.task_log.row(task["item"])
         if row >= 0:
             self.task_log.takeItem(row)
+        if self.task_log.count() == 0:
+            self.task_log.addItem("导出任务会显示在这里")
+            self._task_placeholder = True
+
+    def _task_at(self, index: int) -> dict | None:
+        return self._tasks[index] if 0 <= index < len(self._tasks) else None
+
+    def _task_started(self, index: int) -> None:
+        task = self._task_at(index)
+        if task is not None:
+            task["state"] = "running"
+            task["delete"].setToolTip("停止此项导出并移除任务")
+            task["label"].setText(task["name"] + " · 准备导出…")
 
     def _task_progress(self, index: int, msg: str, frac: float = -1.0) -> None:
-        if not (0 <= index < len(self._tasks)):
+        task = self._task_at(index)
+        if task is None or task["state"] != "running":
             return
-        task = self._tasks[index]
-        if task.get("deleted"):
-            return
-        total = max(1, len(self._tasks))
-        task["label"].setText(f"[{index + 1}/{total}] {msg}")
+        task["label"].setText(f"{task['name']} · {msg.strip()}")
         if frac >= 0.0:
-            # Keep the highest value seen for this file: messages without a
-            # fraction (mixing, ffmpeg setup) must not pull the bar backwards.
-            task["frac"] = max(float(task.get("frac", 0.0)), min(1.0, frac))
-        row = task.get("row")
-        if row is not None:
-            done = index + float(task.get("frac", 0.0))
-            row.set_progress(done / total)
+            task["frac"] = max(task.get("frac", 0.0), frac)
+            task["row"].set_progress(task["frac"])
 
     def _task_file_done(self, index: int, path: str) -> None:
-        if not (0 <= index < len(self._tasks)):
+        task = self._task_at(index)
+        if task is None:
             return
-        task = self._tasks[index]
-        if task.get("deleted"):
-            return
+        task["state"] = "done"
         task["label"].setText("完成 · " + os.path.basename(path))
-        task["frac"] = 1.0
-        if task.get("row") is not None:
-            task["row"].set_progress(1.0)
-        task["play"].setEnabled(True)
-        task["folder"].setEnabled(True)
-        task["play"].clicked.connect(lambda _=False, p=path: os.startfile(p))
-        task["folder"].clicked.connect(lambda _=False, p=path: os.startfile(os.path.dirname(p)))
+        task["row"].set_progress(1.0)
+        for key in ("delete", "play", "folder"):
+            task[key].setEnabled(True)
+        task["delete"].setToolTip("移除记录，不删除导出文件")
+        task["play"].clicked.connect(lambda _=False, p=path: self._open_task_output(p))
+        task["folder"].clicked.connect(lambda _=False, p=path: self._open_task_output(os.path.dirname(p)))
 
-    def _tasks_done(self, ok: bool, msg: str) -> None:
+    def _open_task_output(self, path: str) -> None:
+        try:
+            os.startfile(path)
+        except OSError as exc:
+            QMessageBox.warning(self, "打开导出结果", str(exc))
+
+    def _task_failed(self, index: int, message: str) -> None:
+        task = self._task_at(index)
+        if task is None:
+            return
+        task["state"] = "failed"
+        reason = message.strip().split("\n", 1)[0] or "未知错误"
+        task["label"].setText(f"失败 · {task['name']} · {reason}")
+        task["label"].setToolTip(message)
+        task["delete"].setEnabled(True)
+
+    def _tasks_done(self, _ok: bool, msg: str) -> None:
         self.status.setText(msg)
-        # Let the next "导出" start a fresh worker instead of appending to a
-        # thread that already finished.
+
+    def _task_worker_finished(self) -> None:
+        worker = self.sender()
+        if worker is not self.worker:
+            return
         self.worker = None
+        worker.deleteLater()
+        if self._exit_after_export:
+            self.close()
+            return
+        if self._next_worker is not None:
+            pending, self._next_worker = self._next_worker, None
+            self._run_export_worker(pending)
+
+    def _request_assets(self, path: str, entry: ChartEntry | None = None) -> None:
+        if self.playing:
+            self._pause()
+        self._selection_changed.set()
+        cancelled = self._selection_changed = threading.Event()
+        self._asset_request += 1
+        request = self._asset_request
+        self._assets_loading = True
+        self.status.setText("正在匹配并读取谱面、音频和曲绘…")
+        ffmpeg_dir = self.audio.ffmpeg_dir
+        selected = (entry.chart_path, entry.audio_path, entry.cover_path) if entry is not None else None
+        meta = (entry.song, entry.artist, entry.illustrator, entry.designer) if entry is not None else None
+        old_chart, old_audio, old_path = self.chart, self.current_audio_path, self.current_chart_path
+        fields = (self.chart_edit.text().strip() or old_path,
+                  self.audio_edit.text().strip() or old_audio, self.cover_edit.text().strip())
+        if entry is None:
+            ext = os.path.splitext(path)[1].lower()
+            kind = 1 if ext in AUDIO_EXTS else 2 if ext in IMAGE_EXTS else 0
+            self._pending_asset_picks[kind] = path
+        else:
+            self._pending_asset_picks.clear()
+        picks = tuple(self._pending_asset_picks.items())
+
+        def read_assets() -> None:
+            try:
+                if selected is not None:
+                    chart_path, audio_path, cover_path = selected
+                else:
+                    resolved = list(fields)
+                    matches = []
+                    for kind, picked in picks:
+                        siblings = match_sibling_assets(picked)
+                        if not siblings[kind]:
+                            raise ValueError("无法识别所选文件")
+                        resolved[kind] = siblings[kind]
+                        matches.append(siblings)
+                    # Explicit and existing choices take priority over every auto-match.
+                    for siblings in reversed(matches):
+                        for i, sibling in enumerate(siblings):
+                            if not resolved[i]:
+                                resolved[i] = sibling
+                    chart_path, audio_path, cover_path = resolved
+                chart = None
+                audio = None
+                audio_error = ""
+                if chart_path:
+                    chart = old_chart if chart_path == old_path else load_chart(chart_path)
+                if cancelled.is_set():
+                    return
+                if audio_path and audio_path != old_audio:
+                    try:
+                        audio = decode_float(audio_path, SAMPLE_RATE, ffmpeg_dir)
+                        if audio.size == 0:
+                            raise ValueError("音频时长无效")
+                    except Exception as exc:
+                        audio_error = f"音频读取失败：{exc}"
+                        audio_path = old_audio if selected is None else ""
+                        audio = None
+                if not cancelled.is_set():
+                    self._assets_ready.emit(request, (chart_path, audio_path, cover_path, chart, audio, meta), audio_error)
+            except Exception as exc:
+                if not cancelled.is_set():
+                    self._assets_ready.emit(request, None, f"谱面加载失败：{exc}")
+
+        threading.Thread(target=read_assets, daemon=True).start()
+
+    def _apply_assets(self, request: int, result, message: str) -> None:
+        if request != self._asset_request or self._exit_after_export:
+            return
+        self._assets_loading = False
+        self._pending_asset_picks.clear()
+        if result is None:
+            self.status.setText(message)
+            return
+        chart_path, audio_path, cover_path, chart, audio, meta = result
+        if self.playing:
+            self._pause()
+        if audio_path != self.current_audio_path:
+            self.audio.set_track(audio_path, audio)
+        else:
+            self.audio.seek(0.0)
+        changed_chart = chart is not self.chart
+        self.chart = chart
+        self.current_chart_path = chart_path
+        self.current_audio_path = audio_path
+        self.chart_edit.setText(chart_path)
+        self.audio_edit.setText(audio_path)
+        self._syncing = True
+        try:
+            self.cover_edit.setText(cover_path)
+            if meta is not None:
+                for edit, value in zip((self.song_edit, self.artist_edit, self.illustrator_edit, self.designer_edit), meta):
+                    edit.setText(value)
+            elif changed_chart:
+                self.song_edit.setText(chart.song_name if chart is not None else "")
+                for edit in (self.artist_edit, self.illustrator_edit, self.designer_edit):
+                    edit.clear()
+        finally:
+            self._syncing = False
+        if changed_chart:
+            self.gl.set_chart(chart)
+        self._on_meta()
+        self._recalc_duration()
+        self._seek_to(0.0)
+        self._dirty = True
+        self.status.setText(message or (f"谱面 {chart.note_count} 音符 / {chart.duration:.1f}s" if chart else "未匹配到唯一谱面"))
 
     def load_chart(self, path: str) -> None:
-        try:
-            chart = load_chart(path)
-        except Exception as exc:
-            self.status.setText(f"谱面加载失败: {exc}")
-            return
-        self.chart = chart
-        self.current_chart_path = path
-        self.gl.set_chart(chart)
-        self.chart_edit.setText(path)
-        if not self.song_edit.text():
-            self.song_edit.setText(chart.song_name or "")
-        if not self.cover_edit.text().strip():
-            self.cover_edit.setText(match_cover(path))
-        self._recalc_duration()
-        self.seek.setValue(0)
-        self.current = 0.0
-        self._sfx_cursor = self._chart_time(0.0)
-        self.gl.set_time(0.0)
-        self.status.setText(f"谱面 {chart.note_count} 音符 / {chart.duration:.1f}s")
-        self._dirty = True
+        chart = load_chart(path)
+        self._asset_request += 1
+        self._selection_changed.set()
+        assets = match_sibling_assets(path)
+        self._apply_assets(self._asset_request, (path, self.current_audio_path, assets.cover_path, chart, None, None), "")
 
     def load_audio(self, path: str) -> None:
         was_playing = self.playing
@@ -1583,19 +1780,26 @@ class PreviewWindow(QMainWindow):
         if outro_on:
             base = self.audio.duration if self.audio.duration > 0 else chart_len
             if base > 0:
-                # Same rule as the exporter / RizPlayer: 0.1 s before the audio
-                # ends, but never before the last note (hold tail) is over.
-                notes_end = self.chart.notes_end if self.chart is not None else 0.0
-                self.outro_start = max(0.0, base - watch.OUTRO_LEAD, notes_end)
-                # Video/preview ends when the card lands (same as the export).
-                end = self.outro_start + watch.OUTRO_TOTAL
+                last_judge = self.chart.notes_end if self.chart is not None else 0.0
+                shift = (self.chart.chart_delay if self.chart is not None else 0.0) + self.gl.settings.offset
+                self.outro_start = watch.natural_outro_start(base, last_judge, shift)
+                end = self.outro_start + watch.outro_duration(self.gl.settings.hud_mode)
+        self.audio.bgm_fade_start = self.outro_start
+        self.audio.ap_cue = watch.ap_sound_start(self.outro_start, self.gl.settings.hud_mode)
         self.duration = end
-        lo = int(round(self.intro_start * 1000))
-        self.seek.setRange(lo, max(lo + 1, int(self.duration * 1000)))
-        if getattr(self, "gl", None) is not None:
-            # Keep the renderer in sync: load_chart/load_audio call this method
-            # without going through _apply_live_settings.
-            self.gl.settings.outro_start = self.outro_start
+        self.gl.settings.outro_start = self.outro_start
+        lo = round(self.intro_start * 1000)
+        self._updating_slider = True
+        self.seek.setRange(lo, max(lo + 1, round(self.duration * 1000)))
+        self._updating_slider = False
+        self.total_time.setText(_fmt_time(self.duration))
+        t = max(self.intro_start, min(self.current, self.duration))
+        if t != self.current:
+            if self.playing and t == self.duration:
+                self._pause()
+            self._seek_to(t)
+        else:
+            self._update_playhead(t)
 
     # ------------------------------------------------------------ actions
 
@@ -1644,8 +1848,9 @@ class PreviewWindow(QMainWindow):
         if self._syncing:
             return
         self.gl.settings.hud_mode = self._combo_data(self.r_hud)
-        self.gl.settings.show_watermark = self._combo_data(self.r_hud) != "off"
-        self.gl.update()
+        self.gl.settings.show_watermark = self.gl.settings.hud_mode != "off"
+        self._recalc_duration()
+        self.gl.settings_changed()
         self._dirty = True
 
     def _on_size(self, *_args) -> None:
@@ -1693,6 +1898,8 @@ class PreviewWindow(QMainWindow):
         self._dirty = True
 
     def _on_meta(self) -> None:
+        if self._syncing:
+            return
         self.gl.settings.song_name = self.song_edit.text() or "Untitled"
         self.gl.settings.artist = self.artist_edit.text()
         self.gl.settings.illustrator = self.illustrator_edit.text()
@@ -1704,7 +1911,7 @@ class PreviewWindow(QMainWindow):
     def _on_seek_changed(self, value: int) -> None:
         if self._updating_slider:
             return
-        self._seek_to(value / 1000.0)
+        self._seek_to(self.duration if value == self.seek.maximum() else value / 1000.0)
         self._dirty = True
 
     def _seek_to(self, t: float) -> None:
@@ -1715,15 +1922,20 @@ class PreviewWindow(QMainWindow):
             self.audio.pause()
             self._intro_audio_pending = self.playing
         else:
+            was_on_device = self.audio.playing
+            on_timeline = self.audio.duration <= 0.0 or t < self.audio.duration or self.audio.ap_cue is not None
+            if not on_timeline:
+                self.audio.pause()
             self.audio.seek(t)
+            if self.playing and not was_on_device and on_timeline:
+                self.audio.play(t)
             self._intro_audio_pending = False
         self.sfx.stop_all()
         self._sfx_cursor = self._chart_time(t)
         self._anchor_t = t
         self._anchor_wall = time.monotonic()
         self.gl.set_time(t)
-        self.cur_time.setText(_fmt_time(t))
-        self.total_time.setText(_fmt_time(self.duration))
+        self._update_playhead(t)
 
     def toggle_play(self) -> None:
         if self.playing:
@@ -1744,7 +1956,8 @@ class PreviewWindow(QMainWindow):
         self.audio.set_rate(self.rate)
         self.sfx.set_rate(self.rate)
         if self.current >= 0.0:
-            self.audio.play(self.current)
+            if self.audio.duration <= 0.0 or self.current < self.audio.duration or self.audio.ap_cue is not None:
+                self.audio.play(self.current)
             self._intro_audio_pending = False
         else:
             # The watch card runs before chart time 0; the music starts when
@@ -1754,6 +1967,8 @@ class PreviewWindow(QMainWindow):
         self._anchor_wall = time.monotonic()
         self._sfx_cursor = self._chart_time(self.current)
         self.playing = True
+        self._next_playhead_update = 0.0
+        self._next_status_update = 0.0
         self.play_btn.setText("暂停")
         # 4x while moving (8x caps iGPU playback at ~45 fps), 8x when paused.
         self.gl.set_msaa(4)
@@ -1765,6 +1980,7 @@ class PreviewWindow(QMainWindow):
                 self.current = self.audio.position
             else:
                 self.current = self._current_wall()
+            self.current = max(self.intro_start, min(self.duration, self.current))
         self.audio.pause()
         self._intro_audio_pending = False
         self.sfx.stop_all()
@@ -1772,6 +1988,8 @@ class PreviewWindow(QMainWindow):
         self.play_btn.setText("播放")
         # Back to 8x for still frames (export parity).
         self.gl.set_msaa(8)
+        self.gl.set_time(self.current)
+        self._update_playhead(self.current)
         self._dirty = True
 
     def _chart_time(self, t: float) -> float:
@@ -1822,12 +2040,19 @@ class PreviewWindow(QMainWindow):
 
     # --------------------------------------------------------------- tick
 
+    def _update_playhead(self, t: float) -> None:
+        self._updating_slider = True
+        self.seek.setValue(round(t * 1000))
+        self._updating_slider = False
+        self.cur_time.setText(_fmt_time(t))
+
     def _tick(self) -> None:
+        if not (self.playing or self._dirty):
+            return
+        now = time.monotonic()
         if self.playing:
             if self._intro_audio_pending:
-                # The card runs on the wall clock; the BGM starts at chart 0
-                # (AudioPlayer starts `latency` into the track so it is audible
-                # immediately and in sync from frame one).
+                # Run the card on the wall clock until the BGM starts.
                 t = self._current_wall()
                 if t >= 0.0:
                     self.audio.play(0.0)
@@ -1838,6 +2063,8 @@ class PreviewWindow(QMainWindow):
                     t = 0.0
             elif self.audio.playing:
                 t = self.audio.position
+                self._anchor_t = t
+                self._anchor_wall = now
             else:
                 t = self._current_wall()
             if t >= self.duration:
@@ -1846,16 +2073,16 @@ class PreviewWindow(QMainWindow):
             self.current = t
             self.gl.set_time(t)
             self._trigger_sfx(t)
-            self._updating_slider = True
-            self.seek.setValue(int(t * 1000))
-            self._updating_slider = False
-            self.cur_time.setText(_fmt_time(t))
-            self.total_time.setText(_fmt_time(self.duration))
+            # Labels and the slider need not update at the render/audio cadence.
+            if not self.playing or now >= self._next_playhead_update:
+                self._update_playhead(t)
+                self._next_playhead_update = now + 0.05
             self._dirty = True
         if self._dirty:
             self.gl.update()
             self._dirty = False
-            if self.gl.renderer is not None:
+            if self.gl.renderer is not None and (not self.playing or now >= self._next_status_update):
+                self._next_status_update = now + 0.25
                 buf_ms = self.audio.latency * 1000.0 if self.audio.duration > 0 else 0.0
                 self.status.setText(
                     f"{self.gl.last_frame_ms:.1f} ms/帧 · {self.gl.width()}×{self.gl.height()} 显示"
@@ -1894,6 +2121,26 @@ class PreviewWindow(QMainWindow):
         super().keyPressEvent(event)
 
     def closeEvent(self, event) -> None:
+        if self.worker is not None:
+            event.ignore()
+            if self._exit_after_export:
+                return
+            answer = QMessageBox.question(
+                self, "仍在导出", "仍在导出，是否退出？\n退出会取消正在导出和排队中的任务。",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                return
+            self._exit_after_export = True
+            self._next_worker = None
+            if self.worker is None:
+                event.accept()
+            else:
+                self.worker.stop()
+                self.setEnabled(False)
+                self.status.setText("正在停止导出…")
+                return
+        self._selection_changed.set()
         self.preview_win.close()
         if getattr(self, "_entry_dialog", None) is not None:
             self._entry_dialog.close()

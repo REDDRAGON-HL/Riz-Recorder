@@ -20,6 +20,7 @@ from ..render.assets import AssetStore
 from ..render.renderer import RenderSettings, Renderer
 from ..toolchain import CREATE_NO_WINDOW, find_tool
 from .audio_mix import SAMPLE_RATE, mix_audio
+from .packed420 import Packed420
 
 
 def _make_context(width: int, height: int):
@@ -54,6 +55,11 @@ def _probe_duration(path: str, ffmpeg_dir: str = "") -> float:
         return 0.0
 
 
+def validate_export_size(width: int, height: int, color_mode: str) -> None:
+    if color_mode == "fast" and (width < 2 or height < 2 or width % 2 or height % 2):
+        raise ValueError("GPU 快速导出要求宽高为正偶数")
+
+
 def _encoder_args(encoder: str, crf: int, preset: str) -> list[str]:
     if encoder in ("libx264", "libx265"):
         return ["-preset", preset, "-crf", str(crf)]
@@ -69,6 +75,10 @@ def _encoder_args(encoder: str, crf: int, preset: str) -> list[str]:
 # threads (task page + export dialog, or a second click while the first runs)
 # used to hang or kill each other's context.  Serialise them instead.
 _EXPORT_LOCK = threading.Lock()
+
+
+class ExportCancelled(Exception):
+    pass
 
 
 def export_video(*args, **kwargs) -> str:
@@ -111,27 +121,56 @@ def _export_impl(
     illustrator: str = "",
     designer: str = "",
     progress: Callable[[str], None] | None = None,
+    cancelled: threading.Event | None = None,
+    background: bool = False,
 ) -> str:
+    def check_cancelled() -> None:
+        if cancelled is not None and cancelled.is_set():
+            raise ExportCancelled()
+
+    check_cancelled()
     log = progress or (lambda _msg: None)
+    validate_export_size(width, height, color_mode)
+    gpu420 = color_mode == "fast"
+    pixel_format = "yuv444p" if color_mode == "master" else "yuv420p"
+    color_range = "tv" if color_mode == "compat" else "pc"
+    bt709 = "in_color_matrix=bt709:out_color_matrix=bt709"
+    if not gpu420:
+        video_filters = ["-vf", f"vflip,scale=in_range=full:out_range={color_range}:{bt709}:flags=accurate_rnd+full_chroma_int"]
+    elif encoder.endswith("_qsv"):
+        pixel_format = "nv12"
+        video_filters = ["-vf", f"scale=in_range=pc:out_range=pc:{bt709},format=nv12"]
+    else:
+        video_filters = []
     use_intro = intro and abs(start) < 1e-9
     if use_intro:
         lead_in = intro_preroll
     audio_length = _probe_duration(audio_path, ffmpeg_dir) if audio_path else 0.0
     outro_start = None
+    shift = chart.chart_delay + chart_offset
     if outro:
-        # RizPlayer: the card fires at the first frame where
-        # ``t > audio - 0.1`` **and** ``t >= notesEnd`` (last note / hold tail).
-        base = audio_length if audio_length > 0.0 else chart.duration
-        outro_start = max(0.0, base - watch.OUTRO_LEAD, chart.notes_end)
+        base = audio_length if audio_length > 0.0 else chart.duration + max(0.0, chart_offset)
+        outro_start = watch.natural_outro_start(base, chart.notes_end, shift)
+        if outro_start >= start:
+            # The game dispatches LevelOver on an update, not between samples.
+            offset = lead_in - start
+            outro_start = math.ceil((outro_start + offset) * fps - 1e-9) / fps - offset
     segment = chart.duration - start if duration is None else max(0.05, duration)
-    # An explicit 时长 must win: previously the outro tail always extended the
-    # segment to the end of the song, so the range appeared to be ignored.
-    # With the outro the video ends exactly when the card lands (RizPlayer
-    # appends a WATCH_OUTRO = 1.7 s tail to the frame where the card fires).
-    if outro_start is not None and duration is None:
-        segment = outro_start + watch.OUTRO_TOTAL - start
+    tail = watch.outro_duration(hud_mode)
+    natural_end = outro_start + tail if outro_start is not None else None
+    if natural_end is not None and start > natural_end:
+        raise ValueError("开始时间已超过结束动画的终点")
+    include_final_pose = (
+        natural_end is not None and (duration is None or start + segment >= natural_end)
+    )
+    if include_final_pose:
+        segment = natural_end - start
     total_time = lead_in + segment
-    total_frames = max(1, int(round(total_time * fps)))
+    if include_final_pose:
+        # Keep the animation's terminal pose as the last sample, without a hold.
+        total_frames = max(1, math.ceil(total_time * fps - 1e-9) + 1)
+    else:
+        total_frames = max(1, int(round(total_time * fps)))
     out_abs = os.path.abspath(out_path)
     out_dir = os.path.dirname(out_abs)
     if out_dir:
@@ -141,7 +180,8 @@ def _export_impl(
     if use_intro:
         log(f"进场白卡: 前导 {intro_preroll:.2f}s（chart 0 在 {lead_in:.2f}s）")
     if outro_start is not None:
-        log(f"退场白卡: chart {outro_start:.2f}s 起，共 {watch.OUTRO_TOTAL:.2f}s")
+        kind = "退场白卡 + AP" if hud_mode == "full" else "退场白卡"
+        log(f"{kind}: chart {outro_start:.2f}s 起，共 {tail:.2f}s")
     sfx_dir = os.path.join(assets_root, "audio")
     if audio_path:
         audio = mix_audio(
@@ -155,6 +195,8 @@ def _export_impl(
             hit_volume=hit_volume,
             chart_offset=chart_offset,
             ffmpeg_dir=ffmpeg_dir,
+            outro_start=outro_start,
+            hud_mode=hud_mode,
         )
     else:
         audio = mix_audio(
@@ -168,26 +210,20 @@ def _export_impl(
             hit_volume=hit_volume,
             chart_offset=chart_offset,
             ffmpeg_dir=ffmpeg_dir,
+            outro_start=outro_start,
+            hud_mode=hud_mode,
         )
 
-    audio_tmp = tempfile.NamedTemporaryFile(
-        prefix="rizrec_audio_", suffix=".f32", delete=False, dir=tempfile.gettempdir()
-    )
-    try:
-        audio_tmp.write(np.ascontiguousarray(audio, dtype="<f4").tobytes())
-        audio_tmp.close()
-        audio_path_tmp = audio_tmp.name
-    except Exception:
-        try:
-            audio_tmp.close()
-        finally:
-            pass
-        raise
-
+    check_cancelled()
     ffmpeg = find_tool("ffmpeg", ffmpeg_dir)
     if not ffmpeg:
         raise RuntimeError("找不到 ffmpeg")
 
+    audio_path_tmp = None
+    proc = None
+    monitor = None
+    finished = threading.Event()
+    temp_output = None
     cmd = [
         ffmpeg,
         "-y",
@@ -196,7 +232,8 @@ def _export_impl(
         "-f",
         "rawvideo",
         "-pix_fmt",
-        "rgb24",
+        "yuv420p" if gpu420 else "rgb24",
+        *(["-color_range", "pc"] if gpu420 else []),
         "-s",
         f"{width}x{height}",
         "-r",
@@ -209,8 +246,11 @@ def _export_impl(
         str(SAMPLE_RATE),
         "-ac",
         "2",
+    ]
+    audio_input = len(cmd) + 1
+    cmd += [
         "-i",
-        audio_path_tmp,
+        "",
         "-map",
         "0:v:0",
         "-map",
@@ -218,14 +258,12 @@ def _export_impl(
         "-c:v",
         encoder,
         *(["-preset", preset, "-b:v", f"{bitrate}k"] if bitrate else _encoder_args(encoder, 0 if color_mode == "master" else crf, preset)),
-        "-vf",
-        "vflip,scale=in_range=full:out_range="
-        + ("tv" if color_mode == "compat" else "pc")
-        + ":in_color_matrix=bt709:out_color_matrix=bt709:flags=accurate_rnd+full_chroma_int",
+        *video_filters,
         "-pix_fmt",
-        "yuv444p" if color_mode == "master" else "yuv420p",
+        pixel_format,
         "-color_range",
-        "tv" if color_mode == "compat" else "pc",
+        color_range,
+        *(["-chroma_sample_location", "left"] if gpu420 else []),
         "-colorspace",
         "bt709",
         "-color_primaries",
@@ -251,9 +289,18 @@ def _export_impl(
         out_abs,
     ]
 
-    win, ctx = _make_context(width, height)
-    proc = None
     try:
+        with tempfile.NamedTemporaryFile(prefix="rizrec_audio_", suffix=".f32", delete=False) as tmp:
+            audio_path_tmp = tmp.name
+            tmp.write(np.ascontiguousarray(audio, dtype="<f4").tobytes())
+        cmd[audio_input] = audio_path_tmp
+        # Never expose a partially encoded GUI export as a finished MP4.
+        if cancelled is not None:
+            with tempfile.NamedTemporaryFile(prefix=".rizrec-", suffix=".mp4", dir=out_dir, delete=False) as tmp:
+                temp_output = tmp.name
+            cmd[-1] = temp_output
+        check_cancelled()
+        win, ctx = _make_context(width, height)
         assets = AssetStore(ctx, assets_root)
         settings = RenderSettings(
             speed=speed,
@@ -273,7 +320,8 @@ def _export_impl(
             outro_start=outro_start,
         )
         renderer = Renderer(ctx, chart, assets, width, height, settings)
-        # 4x MSAA keeps diagonal lines, hold edges and note circles smooth.
+        renderer.prepare_outro()
+        # Keep the same MSAA resolve for RGB and GPU-packed 4:2:0.
         max_samples = int(ctx.info.get("GL_MAX_SAMPLES", 0) or 0)
         samples = 8 if max_samples >= 8 else (4 if max_samples >= 4 else 0)
         if samples:
@@ -290,14 +338,34 @@ def _export_impl(
         ctx.viewport = (0, 0, width, height)
         ctx.enable(moderngl.BLEND)
         ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA)
+        packed = Packed420(ctx, width, height) if gpu420 else None
+        black = None
+        source = resolve_tex if samples else target_tex
+        read_fbo = resolve if samples else target
+        if packed is not None:
+            log("回读: GPU BT.709 4:2:0 全范围")
 
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
-            creationflags=CREATE_NO_WINDOW,
+            creationflags=CREATE_NO_WINDOW | (
+                subprocess.BELOW_NORMAL_PRIORITY_CLASS if background and os.name == "nt" else 0
+            ),
         )
+        if cancelled is not None:
+            def _watch_cancel() -> None:
+                while not finished.is_set():
+                    if cancelled.wait(0.05):
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                        return
+
+            monitor = threading.Thread(target=_watch_cancel, daemon=True)
+            monitor.start()
         err_chunks: list[bytes] = []
 
         def _drain() -> None:
@@ -312,11 +380,16 @@ def _export_impl(
         started = time.perf_counter()
         last_report = started
         for frame in range(total_frames):
+            check_cancelled()
             video_t = frame / fps
             chart_t = video_t - lead_in + start
+            if include_final_pose and frame + 1 == total_frames:
+                chart_t = natural_end
             if chart_t < 0.0 and not use_intro:
                 # Lead-in before the chart: black, unless the watch card runs.
-                data = bytes(width * height * 3)
+                if black is None:
+                    black = packed.black_frame() if packed is not None else bytes(width * height * 3)
+                data = black
             else:
                 if profile:
                     _t0 = time.perf_counter()
@@ -326,10 +399,10 @@ def _export_impl(
                     ctx.copy_framebuffer(resolve, target)
                 if profile:
                     _t1 = time.perf_counter()
-                if samples:
-                    data = resolve.read(components=3)
+                if packed is not None:
+                    data = packed.read(source, target)
                 else:
-                    data = target.read(components=3)
+                    data = read_fbo.read(components=3)
                 if profile:
                     _t2 = time.perf_counter()
                     t_render += _t1 - _t0
@@ -354,20 +427,36 @@ def _export_impl(
             )
         proc.stdin.close()
         code = proc.wait()
+        check_cancelled()
         err = b"".join(err_chunks).decode("utf-8", "replace")
         if code != 0:
             raise RuntimeError(f"ffmpeg 失败 ({code}): {err[-2000:]}")
+        if temp_output is not None:
+            os.replace(temp_output, out_abs)
+            temp_output = None
         log(f"完成: {os.path.basename(out_abs)}")
         return out_abs
+    except OSError:
+        check_cancelled()
+        raise
     finally:
-        if proc is not None and proc.poll() is None:
-            try:
+        finished.set()
+        if monitor is not None:
+            monitor.join()
+        if proc is not None:
+            if proc.poll() is None:
                 proc.kill()
-            except Exception:
-                pass
-        try:
-            if os.path.exists(audio_path_tmp):
-                os.remove(audio_path_tmp)
-        except Exception:
-            pass
+            proc.wait()
+        for path in (audio_path_tmp, temp_output):
+            if path is not None:
+                for attempt in range(11):
+                    try:
+                        os.unlink(path)
+                        break
+                    except PermissionError:
+                        # Windows may briefly retain the encoder's file handles after termination.
+                        if attempt < 10:
+                            time.sleep(0.025)
+                    except OSError:
+                        break
         glfw.terminate()

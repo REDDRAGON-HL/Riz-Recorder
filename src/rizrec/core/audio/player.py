@@ -12,8 +12,8 @@ This module keeps everything in one output stream:
 * the BGM is decoded once to a float32 array and the callback advances a read
   position through it (``rate`` is a resampling factor, so speed changes keep
   the same stream);
-* the preview clock is the device clock: ``submitted_frames / sample_rate``
-  minus the stream's own reported output latency.  No guessed constant;
+* the preview clock interpolates against the device's DAC timestamps, falling
+  back to the submitted-frame clock and the stream's reported output latency;
 * hit sounds are **scheduled on the BGM timeline** instead of being fired when
   the UI notices a note, so they land sample-accurately relative to the music
   (the game also triggers sounds on the chart timeline, not on frame ticks).
@@ -27,9 +27,11 @@ from __future__ import annotations
 import heapq
 import os
 import threading
+from collections import deque
 
 import numpy as np
 
+from ..render.watch import AP_OUTRO_TOTAL, AP_SOUND_OFFSET, outro_audio_gain
 from ..toolchain import find_tool
 
 SAMPLE_RATE = 48000
@@ -123,6 +125,8 @@ class AudioPlayer:
         self.playing = False
         self.error = ""
         self.bgm_volume = 1.0
+        self.bgm_fade_start: float | None = None
+        self.ap_cue: float | None = None
         self.sfx_volume = 0.55
         self.sfx_enabled = True
         self.sfx_error = ""
@@ -140,6 +144,8 @@ class AudioPlayer:
         self._base_frames = 0        # submitted frames when playback (re)started
         self._base_time = 0.0        # BGM seconds at that moment
         self._frames = 0             # frames submitted since the stream opened
+        self._clock_samples: deque[tuple[float, float, float, int]] = deque(maxlen=64)
+        self._clock_generation = 0
         self._voices: list[dict] = []
         self._pending: list[tuple[float, str, float]] = []
         self._status_count = 0
@@ -213,19 +219,24 @@ class AudioPlayer:
         if buf.size == 0:
             self.error = "音频时长无效"
             return False
-        self._bgm = buf
-        self.path = path
-        self.duration = len(buf) / SAMPLE_RATE
-        self._bgm_pos = 0.0
-        self._base_time = 0.0
-        self._base_frames = self._frames
-        self._pause_pos = 0.0
+        self.set_track(path, buf)
         return True
 
-    def load_sfx(self, sfx_dir: str) -> None:
-        from ..export.audio_mix import decode_float
+    def set_track(self, path: str, buf: np.ndarray | None) -> None:
+        self.stop()
+        with self._lock:
+            self._bgm = buf
+            self.path = path
+            self.duration = 0.0 if buf is None else len(buf) / SAMPLE_RATE
+            self._bgm_pos = 0.0
+            self._base_time = 0.0
+            self._base_frames = self._frames
+            self._pause_pos = 0.0
 
-        for name in ("hit", "drag"):
+    def load_sfx(self, sfx_dir: str) -> None:
+        from ..export.audio_mix import decode_float, fade_end
+
+        for name in ("hit", "drag", "ap"):
             path = os.path.join(sfx_dir, name + ".wav")
             if not os.path.isfile(path):
                 continue
@@ -234,9 +245,12 @@ class AudioPlayer:
             except Exception as exc:  # pragma: no cover - depends on ffmpeg
                 self.sfx_error = f"{name}.wav 读取失败: {exc}"
                 continue
-            n = min(len(buf), 256)
-            if n:
-                buf[-n:] *= np.linspace(1.0, 0.0, n, dtype=np.float32)[:, None]
+            if name == "ap":
+                buf = fade_end(buf, round((AP_OUTRO_TOTAL - AP_SOUND_OFFSET) * SAMPLE_RATE))
+            else:
+                n = min(len(buf), 256)
+                if n:
+                    buf[-n:] *= np.linspace(1.0, 0.0, n, dtype=np.float32)[:, None]
             self._sfx[name] = buf
 
     @property
@@ -244,12 +258,13 @@ class AudioPlayer:
         return self._stream is not None and bool(self._sfx)
 
     def _limit(self) -> float:
-        """Upper bound for play/seek positions.
-
-        With no BGM loaded ``duration`` is 0 and clamping to it forced every
-        seek/play back to 0 (the preview then could not scrub without audio).
-        """
-        return self.duration if self.duration > 0.0 else 1.0e9
+        """Keep the device clock running through an AP cue past the BGM."""
+        if self.duration <= 0.0:
+            return 1.0e9
+        cue = self.ap_cue
+        if cue is not None:
+            return max(self.duration, cue + AP_OUTRO_TOTAL - AP_SOUND_OFFSET)
+        return self.duration
 
     @property
     def sfx(self) -> SfxFacade:
@@ -271,6 +286,8 @@ class AudioPlayer:
             self._bgm_pos = pos * SAMPLE_RATE
             self._base_time = pos
             self._base_frames = self._frames
+            self._clock_generation += 1
+            self._clock_samples.clear()
             self._voices = []
             self._pending.clear()
             self.playing = True
@@ -280,6 +297,8 @@ class AudioPlayer:
             self._pause_pos = self.position
         with self._lock:
             self.playing = False
+            self._clock_generation += 1
+            self._clock_samples.clear()
             self._voices = []
             self._pending.clear()
             # The read position must survive so a resume without an explicit
@@ -302,6 +321,8 @@ class AudioPlayer:
             self._bgm_pos = seconds * SAMPLE_RATE
             self._base_time = seconds
             self._base_frames = self._frames
+            self._clock_generation += 1
+            self._clock_samples.clear()
             self._pause_pos = seconds
             self._voices = []
             self._pending.clear()
@@ -314,11 +335,10 @@ class AudioPlayer:
         changes speed mid-play.
         """
         rate = max(0.25, min(2.0, rate))
+        if abs(rate - self._rate) < 1e-6:
+            return
+        audible = self.position
         with self._lock:
-            if abs(rate - self._rate) < 1e-6:
-                return
-            submitted = self._bgm_pos / SAMPLE_RATE
-            audible = submitted - self.latency * self._rate
             self._rate = rate
             if self.playing:
                 self._base_time = max(self._base_time, audible)
@@ -340,14 +360,32 @@ class AudioPlayer:
             base = self._base_time
             base_frames = self._base_frames
             step = self._rate
-        elapsed = (self._frames - base_frames) / SAMPLE_RATE
-        pos = base + elapsed * step - self.latency * step
-        pos = max(base, pos)
-        duration = self.duration
-        if duration > 0.0 and pos >= duration:
-            self._pause_pos = duration
+            submitted = self._frames
+        stream = self._stream
+        sample = None
+        if stream is not None:
+            try:
+                device_time = stream.time
+            except Exception:
+                device_time = None
+            if device_time is not None:
+                with self._lock:
+                    while len(self._clock_samples) > 1 and self._clock_samples[1][0] <= device_time:
+                        self._clock_samples.popleft()
+                    if self._clock_samples:
+                        sample = self._clock_samples[0]
+        if sample is not None:
+            dac_time, block_start, block_rate, count = sample
+            # Use the rate of the block actually reaching the DAC, not the UI rate.
+            elapsed = max(0.0, min(count / SAMPLE_RATE, device_time - dac_time))
+            pos = block_start + elapsed * block_rate
+        else:
+            pos = max(base, base + ((submitted - base_frames) / SAMPLE_RATE - self.latency) * step)
+        end = self._limit()
+        if pos >= end:
+            self._pause_pos = end
             self.playing = False
-            return duration
+            return end
         return pos
 
     # ------------------------------------------------------------------
@@ -384,10 +422,13 @@ class AudioPlayer:
         outdata.fill(0.0)
         with self._lock:
             playing = self.playing
+            generation = self._clock_generation
             bgm = self._bgm if playing else None
             pos = self._bgm_pos
             step = self._rate
             gain = self.bgm_volume
+            fade_start = self.bgm_fade_start
+            ap_cue = self.ap_cue
             block_start = pos / SAMPLE_RATE
             block_end = (pos + step * frames) / SAMPLE_RATE
             due = []
@@ -398,10 +439,22 @@ class AudioPlayer:
         if bgm is not None and pos < len(bgm) - 1:
             chunk = _resampled(bgm, pos, step, frames)
             if chunk is not None:
-                if gain != 1.0:
+                if fade_start is not None and block_end >= fade_start:
+                    elapsed = block_start - fade_start + step * np.arange(frames) / SAMPLE_RATE
+                    outdata += chunk * (outro_audio_gain(elapsed) * gain)[:, None]
+                elif gain != 1.0:
                     outdata += chunk * gain
                 else:
                     outdata += chunk
+        if playing and ap_cue is not None and block_end > ap_cue:
+            ap = self._sfx.get("ap")
+            if ap is not None:
+                start = max(0, min(frames, int(np.ceil((ap_cue - block_start) * SAMPLE_RATE / step))))
+                ap_pos = max(0.0, pos + start * step - ap_cue * SAMPLE_RATE)
+                if start < frames and ap_pos < len(ap):
+                    chunk = _resampled(ap, ap_pos, step, frames - start)
+                    if chunk is not None:
+                        outdata[start:] += chunk
         if playing:
             pos += step * frames
         # --- scheduled hit sounds (sample accurate) ------------------
@@ -431,9 +484,15 @@ class AudioPlayer:
                 alive.append(voice)
         np.clip(outdata, -1.0, 1.0, out=outdata)
         with self._lock:
-            if playing:
-                self._bgm_pos = pos
-            self._voices = alive
+            if generation == self._clock_generation:
+                if playing and self.playing:
+                    self._bgm_pos = pos
+                    dac_time = _time.outputBufferDacTime
+                    if dac_time > 0.0:
+                        self._clock_samples.append((dac_time, block_start, step, frames))
+                    else:
+                        self._clock_samples.clear()
+                self._voices = alive
             self._frames += frames
 
     # ------------------------------------------------------------------
